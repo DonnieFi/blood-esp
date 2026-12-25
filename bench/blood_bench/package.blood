@@ -1,0 +1,7 @@
+Package {
+    name: "blood_bench"
+    version: "0.1.0"
+    entry: "blood_bench.main"
+    caps: []
+    ffi: Ffi { symbols: ["esp_*"] }
+}

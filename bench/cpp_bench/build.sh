@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+RT_DIR="$ROOT_DIR/compiler/rt"
+BUILD_DIR="$SCRIPT_DIR/build"
+
+RUST_LLD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+if [[ ! -x "$RUST_LLD" ]]; then
+    echo "ERROR: rust-lld not found at $RUST_LLD" >&2
+    exit 1
+fi
+
+mkdir -p "$BUILD_DIR"
+
+CODEGEN_FLAGS=(
+    --target=riscv32-unknown-none-elf
+    -march=rv32imac_zicsr_zifencei
+    -mabi=ilp32
+    -ffreestanding
+    -ffunction-sections
+    -fdata-sections
+)
+
+TARGET_FLAGS=(
+    "${CODEGEN_FLAGS[@]}"
+    -I"$RT_DIR"
+)
+
+# Assemble startup & compile shared runtime object (non-LTO for memcpy/memset/appdesc)
+clang "${TARGET_FLAGS[@]}" -c "$RT_DIR/start.S" -o "$BUILD_DIR/start.o"
+clang "${TARGET_FLAGS[@]}" -O2 -c "$RT_DIR/blood_rt_embedded.c" -o "$BUILD_DIR/blood_rt_embedded.o"
+
+build_variant() {
+    local name="$1"
+    local opt_flag="$2"
+    local opt_label="$3"
+    shift 3
+    local extra_defs=("$@")
+
+    echo "=== Building C++20 variant: $name ($opt_flag, label=$opt_label) ==="
+
+    # Compile C++20 benchmark + hardware intrinsics to LLVM bitcode for Full-LTO
+    clang++ "${TARGET_FLAGS[@]}" -std=c++20 -fno-exceptions -fno-rtti \
+        "$opt_flag" -emit-llvm -c \
+        -DBENCH_OPT_LABEL="\"$opt_label\"" \
+        "${extra_defs[@]}" \
+        "$SCRIPT_DIR/bench_main.cpp" \
+        -o "$BUILD_DIR/${name}_main.bc"
+
+    clang "${TARGET_FLAGS[@]}" "$opt_flag" -emit-llvm -c \
+        "$RT_DIR/esp_intrinsics.c" \
+        -o "$BUILD_DIR/${name}_intrinsics.bc"
+
+    # Full-LTO via llvm-link + clang LTO codegen (LLVM 23.1.8 end-to-end)
+    llvm-link "$BUILD_DIR/${name}_main.bc" "$BUILD_DIR/${name}_intrinsics.bc" \
+        -o "$BUILD_DIR/${name}_linked.bc"
+
+    clang "${CODEGEN_FLAGS[@]}" "$opt_flag" -c \
+        "$BUILD_DIR/${name}_linked.bc" \
+        -o "$BUILD_DIR/${name}_lto.o"
+
+    # Link with shared ESP32-C6 linker script via rust-lld
+    "$RUST_LLD" -flavor gnu \
+        -T "$RT_DIR/esp32c6.ld" \
+        --gc-sections \
+        -Map="$BUILD_DIR/${name}.map" \
+        "$BUILD_DIR/start.o" \
+        "$BUILD_DIR/${name}_lto.o" \
+        "$BUILD_DIR/blood_rt_embedded.o" \
+        -o "$BUILD_DIR/${name}.elf"
+
+    # Convert ELF to flashable ESP32-C6 image (NO serial/flashing!)
+    esptool --chip esp32c6 elf2image \
+        --flash-mode dio --flash-freq 80m --flash-size 16MB \
+        -o "$BUILD_DIR/${name}.bin" \
+        "$BUILD_DIR/${name}.elf"
+
+    echo "--- llvm-size -A $name.elf ---"
+    llvm-size -A "$BUILD_DIR/${name}.elf"
+}
+
+build_variant "cpp_o3"      "-O3" "O3"
+build_variant "cpp_oz"      "-Oz" "Oz"
+build_variant "cpp_o3_iram" "-O3" "O3_iram" -DIRAM_HOT
+
+echo "=== All 3 C++20 variants built successfully ==="
+ls -lh "$BUILD_DIR"/*.elf "$BUILD_DIR"/*.bin

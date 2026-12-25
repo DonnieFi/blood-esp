@@ -1,0 +1,226 @@
+namespace esp_hal.tests
+
+// Private zero-allocation test wrappers enforcing `@budget(max_heap_allocs: 0)`
+// on every hot ESP32-C6 driver path!
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_gpio_blink() -> bool needs { esp_hal.EspBus } {
+    esp_hal.gpio.enable_output(8)
+    esp_hal.gpio.set_high(8)
+    let on = esp_hal.gpio.is_output_high(8)
+    esp_hal.gpio.toggle(8)
+    let off = esp_hal.gpio.is_output_high(8)
+    esp_hal.gpio.set_high(8)
+    on && !off && esp_hal.gpio.read(8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_uart_format() -> () needs { esp_hal.EspBus } {
+    esp_hal.uart.write_str("ESP32-C6:")
+    esp_hal.uart.write_u32(42_949)
+    esp_hal.uart.putc(' ')
+    esp_hal.uart.write_i32(-123)
+    esp_hal.uart.putc(' ')
+    esp_hal.uart.write_hex32(0x6009_1008)
+    esp_hal.uart.write_line("!")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_systimer_and_cycles() -> (u64, u32) needs { esp_hal.EspBus } {
+    let c0 = esp_hal.timer.cycles()
+    esp_hal.timer.delay_us(100)
+    let c1 = esp_hal.timer.cycles()
+    let us = esp_hal.timer.now_us()
+    (us, esp_hal.timer.elapsed_cycles(c0, c1))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dma_roundtrip() -> esp_hal.dma.DmaReceipt needs { esp_hal.EspBus } {
+    let tx = esp_hal.dma.start_spi_tx(0, 0x4080_1000, 64)
+    esp_hal.dma.wait_complete(move tx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_spi_transfer() -> u8 needs { esp_hal.EspBus } {
+    esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
+    esp_hal.spi.transfer_byte(0x9F)
+}
+
+test "GPIO atomic W1TS/W1TC/toggle/input semantics under SimBus" {
+    provide { esp_hal.SimBus } {
+        // Pin 8 output (ESP32-C6 onboard RGB/LED pin)
+        esp_hal.gpio.enable_output(8)
+        assert (esp_hal.SimControl.gpio_enable() & (1u32 << 8)) != 0
+        assert esp_hal.SimControl.peek_reg(esp_hal.gpio.io_mux_reg(8)) == (1u32 << esp_hal.regs.io_mux.MCU_SEL_S)
+        assert esp_hal.SimControl.peek_reg(esp_hal.gpio.func_out_sel_reg(8)) == esp_hal.gpio.SIG_GPIO_OUT_IDX
+
+        // Pin 2 output alongside pin 8 — W1TS/W1TC must not clobber sibling pins!
+        esp_hal.gpio.enable_output(2)
+        esp_hal.gpio.set_high(8)
+        esp_hal.gpio.set_high(2)
+        assert esp_hal.SimControl.gpio_out() == ((1u32 << 8) | (1u32 << 2))
+        assert esp_hal.gpio.is_output_high(8)
+        assert esp_hal.gpio.is_output_high(2)
+
+        esp_hal.gpio.set_low(8)
+        assert !esp_hal.gpio.is_output_high(8)
+        assert esp_hal.gpio.is_output_high(2)
+
+        esp_hal.gpio.toggle(8)
+        assert esp_hal.gpio.is_output_high(8)
+        esp_hal.gpio.toggle(8)
+        assert !esp_hal.gpio.is_output_high(8)
+
+        // Pin 9 input (BOOT button on ESP32-C6 devkits) with pull-up
+        esp_hal.gpio.enable_input(9, .Up)
+        assert (esp_hal.SimControl.gpio_enable() & (1u32 << 9)) == 0
+        let mux9 = esp_hal.SimControl.peek_reg(esp_hal.gpio.io_mux_reg(9))
+        assert (mux9 & esp_hal.regs.io_mux.FUN_IE) != 0
+        assert (mux9 & esp_hal.regs.io_mux.FUN_PU) != 0
+        assert (mux9 & esp_hal.regs.io_mux.FUN_PD) == 0
+
+        assert !esp_hal.gpio.read(9)
+        esp_hal.SimControl.set_input_pin(9, true)
+        assert esp_hal.gpio.read(9)
+        esp_hal.SimControl.set_input_pin(9, false)
+        assert !esp_hal.gpio.read(9)
+    }
+}
+
+test "GPIO Pin refinement bounds check (0..=30)" {
+    assert esp_hal.gpio.Pin.check(0) is .Some(_)
+    assert esp_hal.gpio.Pin.check(8) is .Some(_)
+    assert esp_hal.gpio.Pin.check(30) is .Some(_)
+    assert esp_hal.gpio.Pin.check(31) is .None
+    assert esp_hal.gpio.Pin.check(255) is .None
+
+    let p0: esp_hal.gpio.Pin = 0
+    let p30: esp_hal.gpio.Pin = 30
+    assert esp_hal.gpio.io_mux_reg(p0) == esp_hal.regs.io_mux.GPIO0_REG
+    assert esp_hal.gpio.io_mux_reg(p30) == esp_hal.regs.io_mux.GPIO30_REG
+}
+
+test "UART zero-heap formatting produces exact ASCII output" {
+    provide { esp_hal.SimBus } {
+        zero_alloc_uart_format()
+        let out = esp_hal.SimControl.uart_text()?
+        assert out == "ESP32-C6:42949 -123 0x60091008!\r\n"
+
+        esp_hal.SimControl.clear_uart()
+        esp_hal.uart.write_u32(0)
+        esp_hal.uart.putc(',')
+        esp_hal.uart.write_i32(std.i32.MIN)
+        esp_hal.uart.putc(',')
+        esp_hal.uart.write_u64(18_446_744_073_709_551_615)
+        esp_hal.uart.putc(',')
+        esp_hal.uart.write_hex8(0x5A)
+        assert esp_hal.SimControl.uart_text()? == "0,-2147483648,18446744073709551615,5A"
+    }
+}
+
+test "SysTimer 16 MHz latching, microsecond conversion, and wrap-safe cycle counter" {
+    provide { esp_hal.SimBus } {
+        // Test 52-bit counter (> 32-bit lo wrap!)
+        let ticks: u64 = (0x0000_0003u64 << 32) | 0x1234_5670u64
+        esp_hal.SimControl.set_systimer_ticks(ticks)
+        assert esp_hal.timer.systimer_ticks() == ticks
+        assert esp_hal.timer.now_us() == ticks / 16
+
+        // Delay advances both SysTimer (16 ticks/us) and CPU cycles (160 cycles/us)
+        esp_hal.SimControl.set_systimer_ticks(0)
+        esp_hal.SimControl.set_cycles(0)
+        let (us, delta_cycles) = zero_alloc_systimer_and_cycles()
+        assert us == 100
+        assert esp_hal.SimControl.total_delay_us() == 100
+        // 100 us * 160 cycles/us + 16 cycles from the second read_cycles() call
+        assert delta_cycles == 16_016
+
+        // Verify wrap-safe 32-bit cycle delta across 0xFFFF_FFFF -> 0
+        assert esp_hal.timer.elapsed_cycles(0xFFFF_FFF0, 0x0000_0010) == 32
+    }
+}
+
+test "linear DmaTransfer enforces completion or explicit cancellation" {
+    provide { esp_hal.SimBus } {
+        // Multi-poll completion lifecycle
+        esp_hal.SimControl.set_gdma_polls(2)
+        let desc = esp_hal.dma.Descriptor.tx_single(0x4080_2000, 128)
+        assert (desc.dw0 & 0xC000_0000) == 0xC000_0000
+        assert (desc.dw0 & 0x0FFF) == 128
+
+        let tx = esp_hal.dma.start_mem_to_periph(1, esp_hal.dma.PERIPH_SPI2, 0x4080_0400, 128)
+        assert tx.channel() == 1
+        assert tx.bytes_requested() == 128
+        assert !esp_hal.dma.is_done(tx)
+        assert !esp_hal.dma.is_done(tx)
+        assert esp_hal.dma.is_done(tx)
+
+        let receipt = esp_hal.dma.wait_complete(move tx)
+        assert receipt.completed
+        assert receipt.channel == 1
+        assert receipt.bytes_requested == 128
+        assert esp_hal.SimControl.gdma_starts() == 1
+        assert esp_hal.SimControl.gdma_cancels() == 0
+        // Fence emitted both before DMA start and after completion
+        assert esp_hal.SimControl.fence_count() == 2
+
+        // Explicit cancellation lifecycle on channel 2
+        let tx2 = esp_hal.dma.start_mem_to_periph(2, esp_hal.dma.PERIPH_I2S0, 0x4080_0800, 256)
+        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gdma.OUT_PERI_SEL_CH2_REG) == esp_hal.dma.PERIPH_I2S0
+        let cancel_receipt = esp_hal.dma.cancel(move tx2)
+        assert !cancel_receipt.completed
+        assert cancel_receipt.channel == 2
+        assert esp_hal.SimControl.gdma_starts() == 2
+        assert esp_hal.SimControl.gdma_cancels() == 1
+    }
+}
+
+test "GPSPI2 master init, polled word/byte transfers, and DMA TX handoff" {
+    provide { esp_hal.SimBus } {
+        esp_hal.spi.init_master(esp_hal.spi.Config {
+            mode: .Mode3,
+            clock_div_pre: 1,
+            clock_cnt_n: 9,
+        })
+        let clk_gate = esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.CLK_GATE_REG)
+        assert (clk_gate & esp_hal.regs.gpspi2.CLK_EN) != 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+
+        // Polled byte transfer with simulated slave response
+        esp_hal.SimControl.set_spi_loopback_rx(0x0000_00EF)
+        let rx = esp_hal.spi.transfer_byte(0x9F)
+        assert rx == 0xEF
+        assert esp_hal.SimControl.spi_transfers() == 1
+
+        // Multi-word FIFO burst write
+        let buf: [u32; 3] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC]
+        esp_hal.spi.write_words(buf)
+        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 95
+        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W1_REG) == 0x5566_7788
+        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W2_REG) == 0x99AA_BBCC
+        assert esp_hal.SimControl.spi_transfers() == 2
+
+        // SPI2 + linear GDMA TX handoff
+        let dma_tx = esp_hal.spi.start_dma_tx(0, 0x4080_3000, 32)
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) != 0
+        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 255
+        let done = esp_hal.dma.wait_complete(move dma_tx)
+        assert done.completed
+        assert done.periph == esp_hal.dma.PERIPH_SPI2
+        assert done.bytes_requested == 32
+    }
+}
+
+test "hot paths execute with strictly zero heap allocations (@budget(max_heap_allocs: 0))" {
+    provide { esp_hal.SimBus } {
+        esp_hal.SimControl.set_spi_loopback_rx(0x42)
+        assert zero_alloc_gpio_blink()
+        zero_alloc_uart_format()
+        let (us, _) = zero_alloc_systimer_and_cycles()
+        assert us == 100
+        let r = zero_alloc_dma_roundtrip()
+        assert r.completed
+        assert zero_alloc_spi_transfer() == 0x42
+    }
+}

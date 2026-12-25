@@ -1,0 +1,7 @@
+Package {
+    name: "esp_hal"
+    caps: []
+    ffi: Ffi {
+        symbols: ["esp_*"]
+    }
+}

@@ -1,0 +1,107 @@
+namespace linear_dma_sensor
+
+/// Prover-elided zero-`unsafe` telemetry checksum over sensor readings.
+@overflow(wrap)
+pub fn hot_sensor_digest(samples: [u32]) -> u32 {
+    let acc: u32 = 0x811c9dc5
+    for i in 0..samples.len() {
+        acc = (acc ^ samples[i]) * 0x01000193
+    }
+    acc
+}
+
+/// Safe, zero-heap ESP32-C6 hardware benchmark & sensor cycle using pure-Blood `esp_hal`.
+///
+/// Notice:
+///   - ZERO `unsafe` blocks
+///   - ZERO lifetime annotations
+///   - Refinement-typed GPIO pin (`Pin <= 30`) and GDMA channel (`Channel <= 2`)
+///   - Static effect capability `needs { esp_hal.EspBus }` — runs identically under
+///     `provide { esp_hal.SimBus }` (host `blood test`) and `provide { esp_hal.Hardware }` (ESP32-C6!)
+@overflow(wrap)
+pub fn hot_gpio_bench(pin: esp_hal.gpio.Pin, pulses: u32) -> u32 needs { esp_hal.EspBus } {
+    let c0 = esp_hal.timer.cycles()
+    loop (i: u32 = 0) {
+        if i >= pulses { break }
+        esp_hal.gpio.set_high(pin)
+        esp_hal.gpio.set_low(pin)
+        continue(i + 1)
+    }
+    esp_hal.timer.elapsed_cycles(c0, esp_hal.timer.cycles())
+}
+
+/// Starts a real ESP32-C6 GDMA transfer and enforces linear completion or cancellation at compile time.
+/// Dropping `tx` without calling `wait_complete(move tx)` or `cancel(move tx)` is a
+/// **compile-time error** (`linear_not_consumed`), closing Rust's `mem::forget` DMA soundness gap!
+pub fn run_linear_dma_tx(ch: esp_hal.dma.Channel, desc_addr: u32, len: u32, wait: bool) -> esp_hal.dma.DmaReceipt needs { esp_hal.EspBus } {
+    let tx = esp_hal.dma.start_spi_tx(ch, desc_addr, len)
+    if wait {
+        esp_hal.dma.wait_complete(move tx)
+    } else {
+        esp_hal.dma.cancel(move tx)
+    }
+}
+
+@overflow(wrap)
+pub fn main() -> u8 {
+    provide { esp_hal.Hardware } {
+        esp_hal.uart.write_line("")
+        esp_hal.uart.write_line("=== BLOOD-ESP PURE-HAL + LINEAR-DMA DEMO ===")
+
+        let t0_us = esp_hal.timer.now_us()
+        let gpio_cycles = hot_gpio_bench(2, 1000)
+        let t1_us = esp_hal.timer.now_us()
+
+        let samples: [u32; 8] = [
+            0x0102_0304, 0x0506_0708, 0x1122_3344, 0x5566_7788,
+            0x99AA_BBCC, 0xDDEE_FF00, 0xCAFE_BABE, 0xDEAD_BEEF,
+        ]
+        let c0 = esp_hal.timer.cycles()
+        let digest = hot_sensor_digest(samples)
+        let c1 = esp_hal.timer.cycles()
+
+        esp_hal.uart.write_str("HAL_GPIO_2000_CYCLES=")
+        esp_hal.uart.write_u32(gpio_cycles)
+        esp_hal.uart.write_str(" SYSTIMER_US=")
+        esp_hal.uart.write_u64(t1_us - t0_us)
+        esp_hal.uart.write_line("")
+
+        esp_hal.uart.write_str("SENSOR_DIGEST=")
+        esp_hal.uart.write_hex32(digest)
+        esp_hal.uart.write_str(" CYCLES=")
+        esp_hal.uart.write_u32(esp_hal.timer.elapsed_cycles(c0, c1))
+        esp_hal.uart.write_line("")
+
+        // Exercise linear GDMA lifecycle (start + clean cancel on unattached SPI2 channel)
+        let desc = esp_hal.dma.Descriptor.tx_single(0x4080_2000, 64)
+        let receipt = run_linear_dma_tx(0, 0x4080_2000, 64, false)
+        esp_hal.uart.write_str("GDMA_DESC_DW0=")
+        esp_hal.uart.write_hex32(desc.dw0)
+        esp_hal.uart.write_str(" LINEAR_DMA_BYTES=")
+        esp_hal.uart.write_u32(receipt.bytes_requested)
+        esp_hal.uart.write_line("")
+
+        esp_hal.uart.write_line("=== HAL_DEMO_OK ===")
+        0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_verify_zero_heap_pipeline() -> (u32, u32) needs { esp_hal.EspBus } {
+    let gpio_cycles = hot_gpio_bench(2, 50)
+    let receipt = run_linear_dma_tx(0, 0x4080_2000, 64, true)
+    assert receipt.completed && receipt.bytes_requested == 64
+    let cancelled = run_linear_dma_tx(1, 0x4080_2040, 32, false)
+    assert !cancelled.completed && cancelled.bytes_requested == 32
+    let samples: [u32; 4] = [10, 20, 30, 40]
+    (gpio_cycles, hot_sensor_digest(samples))
+}
+
+test "pure-Blood HAL firmware runs deterministically on Linux host via SimBus with 0 heap allocs" {
+    provide { esp_hal.SimBus } {
+        let (cycles, digest) = host_verify_zero_heap_pipeline()
+        assert cycles > 0
+        assert digest != 0
+        assert !esp_hal.gpio.is_output_high(2)
+    }
+}

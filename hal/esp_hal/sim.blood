@@ -1,0 +1,562 @@
+namespace esp_hal
+
+/// In-memory deterministic ESP32-C6 peripheral state backing `SimBus`.
+///
+/// Hot peripheral registers (GPIO, IO_MUX, UART TX, SysTimer, GDMA, GPSPI2) live in
+/// pre-sized buffers/scalars so hot HAL operations execute with ZERO heap allocations
+/// even under host simulation (`@budget(max_heap_allocs: 0)`).
+pub struct SimState {
+    pub gpio_out: u32
+    pub gpio_enable: u32
+    pub gpio_ext_in: u32
+    pub io_mux: Vec<u32>
+    pub gpio_func_out: Vec<u32>
+
+    pub systimer_ticks: u64
+    pub systimer_latched: u64
+    pub systimer_valid: bool
+    pub cycles: u32
+    pub total_delay_us: u64
+    pub fence_count: u32
+
+    pub uart_tx: Vec<u8>
+    pub uart_tx_len: u32
+
+    pub gdma_out_conf0: Vec<u32>
+    pub gdma_out_link: Vec<u32>
+    pub gdma_out_peri_sel: Vec<u32>
+    pub gdma_out_int_raw: Vec<u32>
+    pub gdma_out_int_ena: Vec<u32>
+    pub gdma_polls_to_complete: u32
+    pub gdma_poll_counts: Vec<u32>
+    pub gdma_active: Vec<bool>
+    pub gdma_starts: u32
+    pub gdma_cancels: u32
+
+    pub spi_cmd: u32
+    pub spi_addr: u32
+    pub spi_ctrl: u32
+    pub spi_clock: u32
+    pub spi_user: u32
+    pub spi_user1: u32
+    pub spi_user2: u32
+    pub spi_ms_dlen: u32
+    pub spi_misc: u32
+    pub spi_dma_conf: u32
+    pub spi_dma_int_raw: u32
+    pub spi_slave: u32
+    pub spi_clk_gate: u32
+    pub spi_w: Vec<u32>
+    pub spi_loopback_enabled: bool
+    pub spi_loopback_rx0: u32
+    pub spi_transfers: u32
+
+    pub extra_regs: Map<u32, u32>
+}
+
+pub fn SimState.new() -> SimState {
+    SimState {
+        gpio_out: 0,
+        gpio_enable: 0,
+        gpio_ext_in: 0,
+        io_mux: Vec.filled(32, 0u32),
+        gpio_func_out: Vec.filled(32, 0u32),
+        systimer_ticks: 0,
+        systimer_latched: 0,
+        systimer_valid: false,
+        cycles: 0,
+        total_delay_us: 0,
+        fence_count: 0,
+        uart_tx: Vec.filled(512, 0u8),
+        uart_tx_len: 0,
+        gdma_out_conf0: Vec.filled(3, 0u32),
+        gdma_out_link: Vec.filled(3, 0u32),
+        gdma_out_peri_sel: Vec.filled(3, 0u32),
+        gdma_out_int_raw: Vec.filled(3, 0u32),
+        gdma_out_int_ena: Vec.filled(3, 0u32),
+        gdma_polls_to_complete: 0,
+        gdma_poll_counts: Vec.filled(3, 0u32),
+        gdma_active: Vec.filled(3, false),
+        gdma_starts: 0,
+        gdma_cancels: 0,
+        spi_cmd: 0,
+        spi_addr: 0,
+        spi_ctrl: 0,
+        spi_clock: 0,
+        spi_user: 0,
+        spi_user1: 0,
+        spi_user2: 0,
+        spi_ms_dlen: 0,
+        spi_misc: 0,
+        spi_dma_conf: 0,
+        spi_dma_int_raw: 0,
+        spi_slave: 0,
+        spi_clk_gate: 0,
+        spi_w: Vec.filled(16, 0u32),
+        spi_loopback_enabled: false,
+        spi_loopback_rx0: 0,
+        spi_transfers: 0,
+        extra_regs: Map.new(),
+    }
+}
+
+priv fn sim_push_uart_byte(mut s: SimState, ch: u8) -> () {
+    let idx = s.uart_tx_len.to_u64()
+    if idx < s.uart_tx.len() {
+        s.uart_tx[idx] = ch
+        s.uart_tx_len += 1
+    }
+}
+
+priv fn sim_gdma_channel_from_int(addr: u32) -> Option<u64> {
+    if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH0_REG || addr == esp_hal.regs.gdma.OUT_INT_CLR_CH0_REG || addr == esp_hal.regs.gdma.OUT_INT_ENA_CH0_REG {
+        return .Some(0)
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH1_REG || addr == esp_hal.regs.gdma.OUT_INT_CLR_CH1_REG || addr == esp_hal.regs.gdma.OUT_INT_ENA_CH1_REG {
+        return .Some(1)
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH2_REG || addr == esp_hal.regs.gdma.OUT_INT_CLR_CH2_REG || addr == esp_hal.regs.gdma.OUT_INT_ENA_CH2_REG {
+        return .Some(2)
+    }
+    .None
+}
+
+priv fn sim_read32(mut s: SimState, addr: u32) -> u32 {
+    // GPIO registers
+    if addr == esp_hal.regs.gpio.OUT_REG { return s.gpio_out }
+    if addr == esp_hal.regs.gpio.ENABLE_REG { return s.gpio_enable }
+    if addr == esp_hal.regs.gpio.IN_REG {
+        return (s.gpio_out & s.gpio_enable) | (s.gpio_ext_in & ~s.gpio_enable)
+    }
+    if addr >= esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG && addr <= esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG + 30 * 4 {
+        let idx = ((addr - esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG) / 4).to_u64()
+        return s.gpio_func_out[idx]
+    }
+
+    // IO_MUX GPIO0..30 registers (0x6009_0004 .. 0x6009_007C)
+    if addr >= esp_hal.regs.io_mux.GPIO0_REG && addr <= esp_hal.regs.io_mux.GPIO30_REG {
+        let idx = ((addr - esp_hal.regs.io_mux.GPIO0_REG) / 4).to_u64()
+        return s.io_mux[idx]
+    }
+
+    // SysTimer registers
+    if addr == esp_hal.regs.systimer.UNIT0_OP_REG {
+        return if s.systimer_valid { esp_hal.regs.systimer.TIMER_UNIT0_VALUE_VALID } else { 0 }
+    }
+    if addr == esp_hal.regs.systimer.UNIT0_VALUE_HI_REG {
+        return ((s.systimer_latched >> 32) & 0x000F_FFFF).to_u32()
+    }
+    if addr == esp_hal.regs.systimer.UNIT0_VALUE_LO_REG {
+        return (s.systimer_latched & 0xFFFF_FFFF).to_u32()
+    }
+
+    // UART0 status (TX FIFO always ready in simulation)
+    if addr == esp_hal.regs.uart0.STATUS_REG { return 0 }
+
+    // GDMA OUT registers (CH0..CH2)
+    if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH0_REG || addr == esp_hal.regs.gdma.OUT_INT_RAW_CH1_REG || addr == esp_hal.regs.gdma.OUT_INT_RAW_CH2_REG {
+        let ch: u64 = if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH0_REG { 0 } else if addr == esp_hal.regs.gdma.OUT_INT_RAW_CH1_REG { 1 } else { 2 }
+        if s.gdma_active[ch] {
+            if s.gdma_poll_counts[ch] >= s.gdma_polls_to_complete {
+                s.gdma_active[ch] = false
+                s.gdma_out_int_raw[ch] |= esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
+            } else {
+                s.gdma_poll_counts[ch] += 1
+            }
+        }
+        return s.gdma_out_int_raw[ch]
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH0_REG { return s.gdma_out_int_ena[0] }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH1_REG { return s.gdma_out_int_ena[1] }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH2_REG { return s.gdma_out_int_ena[2] }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH0_REG { return s.gdma_out_conf0[0] }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH1_REG { return s.gdma_out_conf0[1] }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH2_REG { return s.gdma_out_conf0[2] }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH0_REG { return s.gdma_out_link[0] }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH1_REG { return s.gdma_out_link[1] }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH2_REG { return s.gdma_out_link[2] }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH0_REG { return s.gdma_out_peri_sel[0] }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH1_REG { return s.gdma_out_peri_sel[1] }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH2_REG { return s.gdma_out_peri_sel[2] }
+
+    // GPSPI2 registers
+    if addr == esp_hal.regs.gpspi2.CMD_REG { return s.spi_cmd }
+    if addr == esp_hal.regs.gpspi2.ADDR_REG { return s.spi_addr }
+    if addr == esp_hal.regs.gpspi2.CTRL_REG { return s.spi_ctrl }
+    if addr == esp_hal.regs.gpspi2.CLOCK_REG { return s.spi_clock }
+    if addr == esp_hal.regs.gpspi2.USER_REG { return s.spi_user }
+    if addr == esp_hal.regs.gpspi2.USER1_REG { return s.spi_user1 }
+    if addr == esp_hal.regs.gpspi2.USER2_REG { return s.spi_user2 }
+    if addr == esp_hal.regs.gpspi2.MS_DLEN_REG { return s.spi_ms_dlen }
+    if addr == esp_hal.regs.gpspi2.MISC_REG { return s.spi_misc }
+    if addr == esp_hal.regs.gpspi2.DMA_CONF_REG { return s.spi_dma_conf }
+    if addr == esp_hal.regs.gpspi2.DMA_INT_RAW_REG { return s.spi_dma_int_raw }
+    if addr == esp_hal.regs.gpspi2.SLAVE_REG { return s.spi_slave }
+    if addr == esp_hal.regs.gpspi2.CLK_GATE_REG { return s.spi_clk_gate }
+    if addr >= esp_hal.regs.gpspi2.W0_REG && addr <= esp_hal.regs.gpspi2.W15_REG {
+        let idx = ((addr - esp_hal.regs.gpspi2.W0_REG) / 4).to_u64()
+        return s.spi_w[idx]
+    }
+
+    s.extra_regs.lookup(addr) ?? 0
+}
+
+priv fn sim_write_gdma_link(mut s: SimState, ch: u64, val: u32) -> () {
+    s.gdma_out_link[ch] = val
+    if (val & esp_hal.regs.gdma.OUTLINK_START_CH0) != 0 {
+        s.gdma_starts += 1
+        s.gdma_poll_counts[ch] = 0
+        if s.gdma_polls_to_complete == 0 {
+            s.gdma_active[ch] = false
+            s.gdma_out_int_raw[ch] |= esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
+        } else {
+            s.gdma_active[ch] = true
+        }
+    }
+    if (val & esp_hal.regs.gdma.OUTLINK_STOP_CH0) != 0 {
+        s.gdma_active[ch] = false
+        s.gdma_cancels += 1
+    }
+}
+
+priv fn sim_write32(mut s: SimState, addr: u32, val: u32) -> () {
+    // GPIO atomic W1TS / W1TC and direct registers
+    if addr == esp_hal.regs.gpio.OUT_REG {
+        s.gpio_out = val
+        return
+    }
+    if addr == esp_hal.regs.gpio.OUT_W1TS_REG {
+        s.gpio_out |= val
+        return
+    }
+    if addr == esp_hal.regs.gpio.OUT_W1TC_REG {
+        s.gpio_out &= ~val
+        return
+    }
+    if addr == esp_hal.regs.gpio.ENABLE_REG {
+        s.gpio_enable = val
+        return
+    }
+    if addr == esp_hal.regs.gpio.ENABLE_W1TS_REG {
+        s.gpio_enable |= val
+        return
+    }
+    if addr == esp_hal.regs.gpio.ENABLE_W1TC_REG {
+        s.gpio_enable &= ~val
+        return
+    }
+    if addr >= esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG && addr <= esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG + 30 * 4 {
+        let idx = ((addr - esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG) / 4).to_u64()
+        s.gpio_func_out[idx] = val
+        return
+    }
+
+    // IO_MUX GPIO0..30
+    if addr >= esp_hal.regs.io_mux.GPIO0_REG && addr <= esp_hal.regs.io_mux.GPIO30_REG {
+        let idx = ((addr - esp_hal.regs.io_mux.GPIO0_REG) / 4).to_u64()
+        s.io_mux[idx] = val
+        return
+    }
+
+    // SysTimer latch update
+    if addr == esp_hal.regs.systimer.UNIT0_OP_REG {
+        if (val & esp_hal.regs.systimer.TIMER_UNIT0_UPDATE) != 0 {
+            s.systimer_latched = s.systimer_ticks
+            s.systimer_valid = true
+        }
+        return
+    }
+
+    // UART0 FIFO TX
+    if addr == esp_hal.regs.uart0.FIFO_REG {
+        sim_push_uart_byte(mut s, (val & 0xFF).to_u8())
+        return
+    }
+
+    // GDMA OUT registers
+    if addr == esp_hal.regs.gdma.OUT_INT_CLR_CH0_REG {
+        s.gdma_out_int_raw[0] &= ~val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_CLR_CH1_REG {
+        s.gdma_out_int_raw[1] &= ~val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_CLR_CH2_REG {
+        s.gdma_out_int_raw[2] &= ~val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH0_REG {
+        s.gdma_out_int_ena[0] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH1_REG {
+        s.gdma_out_int_ena[1] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_INT_ENA_CH2_REG {
+        s.gdma_out_int_ena[2] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH0_REG {
+        s.gdma_out_conf0[0] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH1_REG {
+        s.gdma_out_conf0[1] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_CONF0_CH2_REG {
+        s.gdma_out_conf0[2] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH0_REG {
+        sim_write_gdma_link(mut s, 0, val)
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH1_REG {
+        sim_write_gdma_link(mut s, 1, val)
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_LINK_CH2_REG {
+        sim_write_gdma_link(mut s, 2, val)
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH0_REG {
+        s.gdma_out_peri_sel[0] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH1_REG {
+        s.gdma_out_peri_sel[1] = val
+        return
+    }
+    if addr == esp_hal.regs.gdma.OUT_PERI_SEL_CH2_REG {
+        s.gdma_out_peri_sel[2] = val
+        return
+    }
+
+    // GPSPI2 registers
+    if addr == esp_hal.regs.gpspi2.CMD_REG {
+        // UPDATE self-clears; USR completes transaction and self-clears
+        if (val & esp_hal.regs.gpspi2.USR) != 0 {
+            s.spi_transfers += 1
+            s.spi_dma_int_raw |= esp_hal.regs.gpspi2.TRANS_DONE_INT_RAW
+            if s.spi_loopback_enabled {
+                s.spi_w[0] = s.spi_loopback_rx0
+            }
+        }
+        s.spi_cmd = val & ~(esp_hal.regs.gpspi2.USR | esp_hal.regs.gpspi2.UPDATE)
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.ADDR_REG {
+        s.spi_addr = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.CTRL_REG {
+        s.spi_ctrl = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.CLOCK_REG {
+        s.spi_clock = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.USER_REG {
+        s.spi_user = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.USER1_REG {
+        s.spi_user1 = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.USER2_REG {
+        s.spi_user2 = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.MS_DLEN_REG {
+        s.spi_ms_dlen = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.MISC_REG {
+        s.spi_misc = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.DMA_CONF_REG {
+        s.spi_dma_conf = val & ~(esp_hal.regs.gpspi2.DMA_AFIFO_RST | esp_hal.regs.gpspi2.RX_AFIFO_RST)
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.DMA_INT_CLR_REG {
+        s.spi_dma_int_raw &= ~val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.SLAVE_REG {
+        s.spi_slave = val
+        return
+    }
+    if addr == esp_hal.regs.gpspi2.CLK_GATE_REG {
+        s.spi_clk_gate = val
+        return
+    }
+    if addr >= esp_hal.regs.gpspi2.W0_REG && addr <= esp_hal.regs.gpspi2.W15_REG {
+        let idx = ((addr - esp_hal.regs.gpspi2.W0_REG) / 4).to_u64()
+        s.spi_w[idx] = val
+        return
+    }
+
+    s.extra_regs.insert(addr, val)
+}
+
+/// Test inspection & stimulus control surface paired with `SimBus`.
+pub shareable service SimControl {
+    fn set_input_pin(pin: u8, high: bool) -> ()
+    fn gpio_out() -> u32
+    fn gpio_enable() -> u32
+    fn uart_len() -> u32
+    fn uart_byte(idx: u32) -> u8
+    fn uart_text() -> str fails { std.Malformed }
+    fn clear_uart() -> ()
+    fn set_systimer_ticks(ticks: u64) -> ()
+    fn set_cycles(c: u32) -> ()
+    fn total_delay_us() -> u64
+    fn set_gdma_polls(polls: u32) -> ()
+    fn gdma_starts() -> u32
+    fn gdma_cancels() -> u32
+    fn set_spi_loopback_rx(word0: u32) -> ()
+    fn spi_transfers() -> u32
+    fn fence_count() -> u32
+    fn peek_reg(addr: u32) -> u32
+    fn poke_reg(addr: u32, val: u32) -> ()
+}
+
+/// Deterministic in-memory ESP32-C6 hardware simulator layer.
+///
+/// Use `provide { esp_hal.SimBus } { ... }` in `blood test` to test firmware
+/// on Linux/macOS with zero real hardware attached.
+pub layer SimBus: EspBus, SimControl {
+    let state: Shared<Mutex<SimState>> = Shared.new_mutex(SimState.new())
+
+    fn read32(addr: u32) -> u32 {
+        state.with_mutex { mut s => sim_read32(mut s, addr) }
+    }
+
+    fn write32(addr: u32, val: u32) -> () {
+        state.with_mutex { mut s => sim_write32(mut s, addr, val) }
+    }
+
+    fn read_cycles() -> u32 {
+        state.with_mutex { mut s =>
+            s.cycles = s.cycles.wrapping_add(16)
+            s.cycles
+        }
+    }
+
+    fn delay_us(us: u32) -> () {
+        state.with_mutex { mut s =>
+            s.total_delay_us += us.to_u64()
+            s.cycles = s.cycles.wrapping_add(us.wrapping_mul(160))
+            s.systimer_ticks += us.to_u64() * 16
+        }
+    }
+
+    fn fence() -> () {
+        state.with_mutex { mut s => s.fence_count += 1 }
+    }
+
+    fn uart_putc(ch: u8) -> () {
+        state.with_mutex { mut s => sim_push_uart_byte(mut s, ch) }
+    }
+
+    fn set_input_pin(pin: u8, high: bool) -> () {
+        state.with_mutex { mut s =>
+            if pin <= 30 {
+                let mask: u32 = 1u32 << pin
+                if high {
+                    s.gpio_ext_in |= mask
+                } else {
+                    s.gpio_ext_in &= ~mask
+                }
+            }
+        }
+    }
+
+    fn gpio_out() -> u32 {
+        state.with_mutex { s => s.gpio_out }
+    }
+
+    fn gpio_enable() -> u32 {
+        state.with_mutex { s => s.gpio_enable }
+    }
+
+    fn uart_len() -> u32 {
+        state.with_mutex { s => s.uart_tx_len }
+    }
+
+    fn uart_byte(idx: u32) -> u8 {
+        state.with_mutex { s =>
+            let i = idx.to_u64()
+            if i < s.uart_tx_len.to_u64() { s.uart_tx[i] } else { 0 }
+        }
+    }
+
+    fn uart_text() -> str fails { std.Malformed } {
+        let bytes: Vec<u8> = state.with_mutex { s =>
+            let n = s.uart_tx_len.to_u64()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                out.push(s.uart_tx[i])
+            }
+            out
+        }
+        std.text.from_utf8(bytes)?
+    }
+
+    fn clear_uart() -> () {
+        state.with_mutex { mut s => s.uart_tx_len = 0 }
+    }
+
+    fn set_systimer_ticks(ticks: u64) -> () {
+        state.with_mutex { mut s => s.systimer_ticks = ticks }
+    }
+
+    fn set_cycles(c: u32) -> () {
+        state.with_mutex { mut s => s.cycles = c }
+    }
+
+    fn total_delay_us() -> u64 {
+        state.with_mutex { s => s.total_delay_us }
+    }
+
+    fn set_gdma_polls(polls: u32) -> () {
+        state.with_mutex { mut s => s.gdma_polls_to_complete = polls }
+    }
+
+    fn gdma_starts() -> u32 {
+        state.with_mutex { s => s.gdma_starts }
+    }
+
+    fn gdma_cancels() -> u32 {
+        state.with_mutex { s => s.gdma_cancels }
+    }
+
+    fn set_spi_loopback_rx(word0: u32) -> () {
+        state.with_mutex { mut s =>
+            s.spi_loopback_enabled = true
+            s.spi_loopback_rx0 = word0
+        }
+    }
+
+    fn spi_transfers() -> u32 {
+        state.with_mutex { s => s.spi_transfers }
+    }
+
+    fn fence_count() -> u32 {
+        state.with_mutex { s => s.fence_count }
+    }
+
+    fn peek_reg(addr: u32) -> u32 {
+        state.with_mutex { mut s => sim_read32(mut s, addr) }
+    }
+
+    fn poke_reg(addr: u32, val: u32) -> () {
+        state.with_mutex { mut s => sim_write32(mut s, addr, val) }
+    }
+}

@@ -1,0 +1,96 @@
+namespace esp32c6.pac_tests
+
+test "peripheral base addresses match ESP32-C6 TRM" {
+    assert esp32c6.base.UART_BASE == 0x6000_0000
+    assert esp32c6.base.UART1_BASE == 0x6000_1000
+    assert esp32c6.base.I2C_EXT_BASE == 0x6000_4000
+    assert esp32c6.base.RMT_BASE == 0x6000_6000
+    assert esp32c6.base.LEDC_BASE == 0x6000_7000
+    assert esp32c6.base.TIMERGROUP0_BASE == 0x6000_8000
+    assert esp32c6.base.TIMERGROUP1_BASE == 0x6000_9000
+    assert esp32c6.base.SYSTIMER_BASE == 0x6000_A000
+    assert esp32c6.base.INTMTX_BASE == 0x6001_0000
+    assert esp32c6.base.GDMA_BASE == 0x6008_0000
+    assert esp32c6.base.SPI2_BASE == 0x6008_1000
+    assert esp32c6.base.IO_MUX_BASE == 0x6009_0000
+    assert esp32c6.base.GPIO_BASE == 0x6009_1000
+    assert esp32c6.base.HP_SYSTEM_BASE == 0x6009_5000
+    assert esp32c6.base.PCR_BASE == 0x6009_6000
+    assert esp32c6.base.LP_WDT_BASE == 0x600B_1C00
+}
+
+test "GPIO and IO_MUX registers match ESP32-C6 silicon" {
+    assert esp32c6.gpio.BASE == 0x6009_1000
+    assert esp32c6.gpio.OUT_REG == 0x6009_1004
+    assert esp32c6.gpio.OUT_W1TS_REG == 0x6009_1008
+    assert esp32c6.gpio.OUT_W1TC_REG == 0x6009_100C
+    assert esp32c6.gpio.ENABLE_REG == 0x6009_1020
+    assert esp32c6.gpio.ENABLE_W1TS_REG == 0x6009_1024
+    assert esp32c6.gpio.ENABLE_W1TC_REG == 0x6009_1028
+    assert esp32c6.gpio.IN_REG == 0x6009_103C
+    assert esp32c6.gpio.FUNC0_OUT_SEL_CFG_REG == 0x6009_1554
+
+    assert esp32c6.io_mux.BASE == 0x6009_0000
+    assert esp32c6.io_mux.GPIO0_REG == 0x6009_0004
+    assert esp32c6.io_mux.GPIO8_REG == 0x6009_0024
+    assert esp32c6.io_mux.GPIO30_REG == 0x6009_007C
+    assert esp32c6.io_mux.MCU_SEL_S == 12
+    assert esp32c6.io_mux.MCU_SEL_M == 0x0000_7000
+    assert esp32c6.io_mux.FUN_IE == 0x0000_0200
+    assert esp32c6.io_mux.FUN_PU == 0x0000_0100
+    assert esp32c6.io_mux.FUN_PD == 0x0000_0080
+}
+
+test "SysTimer registers and update/valid bits" {
+    assert esp32c6.systimer.CONF_REG == 0x6000_A000
+    assert esp32c6.systimer.UNIT0_OP_REG == 0x6000_A004
+    assert esp32c6.systimer.TIMER_UNIT0_VALUE_VALID == 0x2000_0000
+    assert esp32c6.systimer.TIMER_UNIT0_UPDATE == 0x4000_0000
+    assert esp32c6.systimer.UNIT0_VALUE_HI_REG == 0x6000_A040
+    assert esp32c6.systimer.UNIT0_VALUE_LO_REG == 0x6000_A044
+}
+
+test "UART0, UART1, TIMG0, TIMG1 parameterized instances" {
+    assert esp32c6.uart0.FIFO_REG == 0x6000_0000
+    assert esp32c6.uart0.STATUS_REG == 0x6000_001C
+    assert esp32c6.uart1.FIFO_REG == 0x6000_1000
+    assert esp32c6.uart1.STATUS_REG == 0x6000_101C
+    assert esp32c6.uart0.TXFIFO_CNT_S == 16
+    assert esp32c6.uart0.TXFIFO_CNT_M == 0x00FF_0000
+
+    assert esp32c6.timg0.T0CONFIG_REG == 0x6000_8000
+    assert esp32c6.timg1.T0CONFIG_REG == 0x6000_9000
+}
+
+test "GDMA and GPSPI2 registers and masks" {
+    assert esp32c6.gdma.OUT_INT_RAW_CH0_REG == 0x6008_0030
+    assert esp32c6.gdma.OUT_INT_CLR_CH0_REG == 0x6008_003C
+    assert esp32c6.gdma.OUT_CONF0_CH0_REG == 0x6008_00D0
+    assert esp32c6.gdma.OUT_LINK_CH0_REG == 0x6008_00E0
+    assert esp32c6.gdma.OUT_PERI_SEL_CH0_REG == 0x6008_0100
+    assert esp32c6.gdma.OUTLINK_START_CH0 == 0x0020_0000
+    assert esp32c6.gdma.OUTLINK_STOP_CH0 == 0x0010_0000
+    assert esp32c6.gdma.OUT_EOF_CH0_INT_RAW == 2
+    assert esp32c6.gdma.OUT_TOTAL_EOF_CH0_INT_RAW == 8
+
+    assert esp32c6.gpspi2.CMD_REG == 0x6008_1000
+    assert esp32c6.gpspi2.CLOCK_REG == 0x6008_100C
+    assert esp32c6.gpspi2.USER_REG == 0x6008_1010
+    assert esp32c6.gpspi2.MS_DLEN_REG == 0x6008_101C
+    assert esp32c6.gpspi2.DMA_CONF_REG == 0x6008_1030
+    assert esp32c6.gpspi2.W0_REG == 0x6008_1098
+    assert esp32c6.gpspi2.W15_REG == 0x6008_10D4
+    assert esp32c6.gpspi2.CLK_GATE_REG == 0x6008_10E8
+    assert esp32c6.gpspi2.USR == 0x0100_0000
+    assert esp32c6.gpspi2.UPDATE == 0x0080_0000
+}
+
+test "PCR, HP_SYSTEM, INTMTX, I2C0, RMT, LEDC, LP_WDT base addresses" {
+    assert esp32c6.pcr.UART0_CONF_REG == 0x6009_6000
+    assert esp32c6.hp_system.EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL_REG == 0x6009_5000
+    assert esp32c6.intmtx.BASE == 0x6001_0000
+    assert esp32c6.i2c0.SCL_LOW_PERIOD_REG == 0x6000_4000
+    assert esp32c6.rmt.CH0DATA_REG == 0x6000_6000
+    assert esp32c6.ledc.CH0_CONF0_REG == 0x6000_7000
+    assert esp32c6.lp_wdt.CONFIG0_REG == 0x600B_1C00
+}

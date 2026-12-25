@@ -1,0 +1,186 @@
+namespace esp_hal.dma
+
+/// Refinement-typed ESP32-C6 GDMA channel index (ESP32-C6 has 3 channels: 0, 1, 2).
+pub type Channel = u8 where self <= 2
+
+/// GDMA peripheral trigger IDs from Espressif `soc/gdma_channel.h`.
+pub const PERIPH_SPI2: u32 = 0
+pub const PERIPH_UHCI0: u32 = 2
+pub const PERIPH_I2S0: u32 = 3
+pub const PERIPH_AES0: u32 = 6
+pub const PERIPH_SHA0: u32 = 7
+pub const PERIPH_ADC0: u32 = 8
+pub const PERIPH_PARLIO0: u32 = 9
+
+/// Hardware 12-byte ESP32-C6 GDMA linked-list descriptor (`dw0`, `buf_addr`, `next_addr`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Descriptor {
+    pub dw0: u32
+    pub buf_addr: u32
+    pub next_addr: u32
+}
+
+/// Build a single-buffer terminal TX descriptor owned by DMA (`OWNER=1`, `SUC_EOF=1`).
+pub fn Descriptor.tx_single(buf_addr: u32, len: u32) -> Descriptor requires len <= 4092 {
+    let size_field = len & 0x0FFF
+    let len_field = (len & 0x0FFF) << 12
+    // Bit 31: OWNER = 1 (DMA), Bit 30: SUC_EOF = 1 (end of frame)
+    let dw0: u32 = 0xC000_0000 | len_field | size_field
+    Descriptor { dw0, buf_addr, next_addr: 0 }
+}
+
+/// Non-linear receipt returned once a `DmaTransfer` has been cleanly finished or cancelled.
+@derive(Copy, Eq)
+pub struct DmaReceipt {
+    pub channel: Channel
+    pub periph: u32
+    pub desc_addr: u32
+    pub bytes_requested: u32
+    pub completed: bool
+}
+
+/// Linear handle representing an **in-flight ESP32-C6 GDMA transfer**.
+///
+/// Unlike Rust's affine types — where `core::mem::forget(transfer)` silently leaks an
+/// active DMA transfer while the hardware keeps reading/writing freed stack memory —
+/// Blood's `linear struct` makes dropping, leaking, or forgetting a `DmaTransfer` a
+/// **compile-time error** (`linear_not_consumed`).
+///
+/// Every code path MUST consume the transfer via `wait_complete(move tx)` or `cancel(move tx)`.
+pub linear struct DmaTransfer {
+    priv channel: Channel
+    priv periph: u32
+    priv desc_addr: u32
+    priv bytes_requested: u32
+}
+
+pub fn DmaTransfer.channel(tx: DmaTransfer) -> Channel { tx.channel }
+pub fn DmaTransfer.periph(tx: DmaTransfer) -> u32 { tx.periph }
+pub fn DmaTransfer.desc_addr(tx: DmaTransfer) -> u32 { tx.desc_addr }
+pub fn DmaTransfer.bytes_requested(tx: DmaTransfer) -> u32 { tx.bytes_requested }
+
+priv fn out_int_raw_reg(ch: Channel) -> u32 {
+    esp_hal.regs.gdma.OUT_INT_RAW_CH0_REG + ch.to_u32() * 0x10
+}
+
+priv fn out_int_clr_reg(ch: Channel) -> u32 {
+    esp_hal.regs.gdma.OUT_INT_CLR_CH0_REG + ch.to_u32() * 0x10
+}
+
+priv fn out_conf0_reg(ch: Channel) -> u32 {
+    esp_hal.regs.gdma.OUT_CONF0_CH0_REG + ch.to_u32() * 0xC0
+}
+
+priv fn out_link_reg(ch: Channel) -> u32 {
+    esp_hal.regs.gdma.OUT_LINK_CH0_REG + ch.to_u32() * 0xC0
+}
+
+priv fn out_peri_sel_reg(ch: Channel) -> u32 {
+    esp_hal.regs.gdma.OUT_PERI_SEL_CH0_REG + ch.to_u32() * 0xC0
+}
+
+/// Start a memory-to-peripheral GDMA TX transfer on `channel`.
+///
+/// Programs the ESP32-C6 GDMA TX channel FSM reset, peripheral trigger mux,
+/// interrupt clear, memory fence, and descriptor link start, then returns a
+/// `linear DmaTransfer` that MUST be awaited or cancelled before leaving scope.
+pub fn start_mem_to_periph(
+    channel: Channel,
+    periph: u32,
+    desc_addr: u32,
+    len: u32,
+) -> DmaTransfer needs { esp_hal.EspBus } {
+    let conf0 = out_conf0_reg(channel)
+    // Pulse OUT_RST to reset TX channel FSM and FIFO pointers
+    esp_hal.EspBus.write32(conf0, esp_hal.regs.gdma.OUT_RST_CH0)
+    esp_hal.EspBus.write32(conf0, 0)
+
+    // Bind TX channel to target peripheral
+    esp_hal.EspBus.write32(out_peri_sel_reg(channel), periph & 0x3F)
+
+    // Clear any stale TX interrupt flags
+    esp_hal.EspBus.write32(out_int_clr_reg(channel), 0xFF)
+
+    // Ensure RAM descriptor and payload writes are visible to AHB DMA before starting
+    esp_hal.EspBus.fence()
+
+    // Program lower 20 bits of SRAM descriptor address and trigger OUTLINK_START
+    let link_val = (desc_addr & esp_hal.regs.gdma.OUTLINK_ADDR_CH0) | esp_hal.regs.gdma.OUTLINK_START_CH0
+    esp_hal.EspBus.write32(out_link_reg(channel), link_val)
+
+    DmaTransfer {
+        channel,
+        periph,
+        desc_addr,
+        bytes_requested: len,
+    }
+}
+
+/// Start a GDMA TX transfer targeting ESP32-C6 GPSPI2 (`PERIPH_SPI2 = 0`).
+pub fn start_spi_tx(
+    channel: Channel,
+    desc_addr: u32,
+    len: u32,
+) -> DmaTransfer needs { esp_hal.EspBus } {
+    start_mem_to_periph(channel, PERIPH_SPI2, desc_addr, len)
+}
+
+/// Non-blocking poll: returns `true` when the hardware signals TX EOF or DONE.
+pub fn is_done(tx: DmaTransfer) -> bool needs { esp_hal.EspBus } {
+    let raw = esp_hal.EspBus.read32(out_int_raw_reg(tx.channel))
+    let done_mask = esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW
+    (raw & done_mask) != 0
+}
+
+/// Block until the in-flight GDMA transfer completes, clear interrupt flags,
+/// emit a fence, and consume the linear `DmaTransfer`.
+pub fn wait_complete(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus } {
+    let ch = tx.channel
+    let periph = tx.periph
+    let desc_addr = tx.desc_addr
+    let bytes_requested = tx.bytes_requested
+    let raw_reg = out_int_raw_reg(ch)
+    let done_mask = esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW
+
+    while (esp_hal.EspBus.read32(raw_reg) & done_mask) == 0 {
+        ()
+    }
+    esp_hal.EspBus.write32(out_int_clr_reg(ch), done_mask)
+    esp_hal.EspBus.fence()
+
+    // Consume linear handle by destructuring in its home namespace
+    let DmaTransfer { channel: _, periph: _, desc_addr: _, bytes_requested: _ } = tx
+    DmaReceipt {
+        channel: ch,
+        periph,
+        desc_addr,
+        bytes_requested,
+        completed: true,
+    }
+}
+
+/// Abort an in-flight GDMA transfer cleanly: assert `OUTLINK_STOP`, reset the
+/// TX channel FSM, clear interrupt flags, emit a fence, and consume `DmaTransfer`.
+pub fn cancel(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus } {
+    let ch = tx.channel
+    let periph = tx.periph
+    let desc_addr = tx.desc_addr
+    let bytes_requested = tx.bytes_requested
+
+    esp_hal.EspBus.write32(out_link_reg(ch), esp_hal.regs.gdma.OUTLINK_STOP_CH0)
+    let conf0 = out_conf0_reg(ch)
+    esp_hal.EspBus.write32(conf0, esp_hal.regs.gdma.OUT_RST_CH0)
+    esp_hal.EspBus.write32(conf0, 0)
+    esp_hal.EspBus.write32(out_int_clr_reg(ch), 0xFF)
+    esp_hal.EspBus.fence()
+
+    let DmaTransfer { channel: _, periph: _, desc_addr: _, bytes_requested: _ } = tx
+    DmaReceipt {
+        channel: ch,
+        periph,
+        desc_addr,
+        bytes_requested,
+        completed: false,
+    }
+}

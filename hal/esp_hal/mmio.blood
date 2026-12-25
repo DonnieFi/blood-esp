@@ -1,0 +1,126 @@
+namespace esp_hal
+
+/// Low-level C/LLVM LTO-inlined hardware intrinsics for the ESP32-C6 (RV32IMAC).
+///
+/// Implemented in `compiler/rt/` as single-instruction volatile MMIO (`lw`/`sw`),
+/// `csrr rd, mcycle`, microsecond busy-wait delay, memory fence, and UART0 TX.
+/// Users never call `RawEsp` directly — wire `provide { esp_hal.Hardware }` at
+/// the firmware entry point and program against `esp_hal.EspBus` with zero `unsafe`.
+pub shareable extern service RawEsp {
+    fn mmio_read32(addr: u32) -> u32 = "esp_mmio_read32"
+    fn mmio_write32(addr: u32, val: u32) -> () = "esp_mmio_write32"
+    fn read_cycles() -> u32 = "esp_read_cycles"
+    fn delay_us(us: u32) -> () = "esp_delay_us"
+    fn fence() -> () = "esp_fence"
+    fn uart_putc(ch: u8) -> () = "esp_uart_putc"
+}
+
+/// Abstract ESP32-C6 hardware bus service.
+///
+/// Blood statically monomorphizes `service` + `layer` calls at compile time:
+/// - On ESP32-C6 hardware: `provide { esp_hal.Hardware }` compiles directly to
+///   LTO-inlined `lw`/`sw`/`csrr` instructions with zero vtable overhead.
+/// - On host machines: `provide { esp_hal.SimBus }` executes full firmware logic
+///   deterministically in memory via `blood test`.
+pub shareable service EspBus {
+    fn read32(addr: u32) -> u32
+    fn write32(addr: u32, val: u32) -> ()
+    fn read_cycles() -> u32
+    fn delay_us(us: u32) -> ()
+    fn fence() -> ()
+    fn uart_putc(ch: u8) -> ()
+}
+
+/// Zero-cost hardware layer implementing `EspBus` directly via `RawEsp` intrinsics.
+pub layer HardwareLayer: EspBus needs { RawEsp } {
+    fn read32(addr: u32) -> u32 { RawEsp.mmio_read32(addr) }
+    fn write32(addr: u32, val: u32) -> () { RawEsp.mmio_write32(addr, val) }
+    fn read_cycles() -> u32 { RawEsp.read_cycles() }
+    fn delay_us(us: u32) -> () { RawEsp.delay_us(us) }
+    fn fence() -> () { RawEsp.fence() }
+    fn uart_putc(ch: u8) -> () { RawEsp.uart_putc(ch) }
+}
+
+/// Zero-cost ESP32-C6 hardware bundle for `EspBus`.
+///
+/// Firmware entry points simply write `provide { esp_hal.Hardware } { ... }`:
+/// Blood statically monomorphizes every `EspBus` call directly to `RawEsp` (`esp_*`),
+/// which LLVM LTO inlines to single-instruction RV32IMAC `lw`/`sw`/`csrr`.
+pub bundle Hardware = { RawEsp, HardwareLayer }
+
+/// Freestanding smoke-test export exercising GPIO, Timer, UART, SPI, and linear GDMA
+/// over `esp_hal.Hardware` (used to verify `--release --emit ir --target wasm32-unknown-unknown`).
+@export("esp_hal_ir_smoke")
+pub fn hardware_ir_smoke() -> u8 {
+    provide { Hardware } {
+        esp_hal.gpio.enable_output(8)
+        esp_hal.gpio.set_high(8)
+        let c0 = esp_hal.timer.cycles()
+        esp_hal.timer.delay_us(10)
+        esp_hal.uart.write_line("ESP32-C6 Blood HAL")
+        esp_hal.uart.write_hex32(esp_hal.regs.gpio.OUT_W1TS_REG)
+        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
+        let rx = esp_hal.spi.transfer_byte(0x9F)
+        let tx = esp_hal.spi.start_dma_tx(0, 0x4080_1000, 64)
+        let receipt = esp_hal.dma.wait_complete(move tx)
+        let ticks = esp_hal.timer.systimer_ticks()
+        let c1 = esp_hal.timer.cycles()
+        let dt = esp_hal.timer.elapsed_cycles(c0, c1)
+        esp_hal.gpio.set_low(8)
+        let sum = dt.wrapping_add(rx.to_u32()).wrapping_add(receipt.bytes_requested).wrapping_add(ticks.to_u32())
+        (sum & 0xFF).to_u8()
+    }
+}
+
+namespace esp_hal.mmio
+
+/// Read a 32-bit memory-mapped hardware register.
+@inline
+pub fn read32(addr: u32) -> u32 needs { esp_hal.EspBus } {
+    esp_hal.EspBus.read32(addr)
+}
+
+/// Write a 32-bit memory-mapped hardware register.
+@inline
+pub fn write32(addr: u32, val: u32) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.write32(addr, val)
+}
+
+/// Read-modify-write: set all bits present in `mask`.
+@inline
+pub fn set_bits(addr: u32, mask: u32) -> () needs { esp_hal.EspBus } {
+    let cur = esp_hal.EspBus.read32(addr)
+    esp_hal.EspBus.write32(addr, cur | mask)
+}
+
+/// Read-modify-write: clear all bits present in `mask`.
+@inline
+pub fn clear_bits(addr: u32, mask: u32) -> () needs { esp_hal.EspBus } {
+    let cur = esp_hal.EspBus.read32(addr)
+    esp_hal.EspBus.write32(addr, cur & ~mask)
+}
+
+/// Read-modify-write: clear bits in `clear_mask`, then OR in `set_mask`.
+@inline
+pub fn modify(addr: u32, clear_mask: u32, set_mask: u32) -> () needs { esp_hal.EspBus } {
+    let cur = esp_hal.EspBus.read32(addr)
+    esp_hal.EspBus.write32(addr, (cur & ~clear_mask) | set_mask)
+}
+
+/// Emit a full hardware memory/MMIO ordering fence.
+@inline
+pub fn fence() -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.fence()
+}
+
+/// Read the 32-bit RISC-V `mcycle` hardware cycle counter.
+@inline
+pub fn read_cycles() -> u32 needs { esp_hal.EspBus } {
+    esp_hal.EspBus.read_cycles()
+}
+
+/// Delay for `us` microseconds.
+@inline
+pub fn delay_us(us: u32) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.delay_us(us)
+}

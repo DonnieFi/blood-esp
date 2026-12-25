@@ -1,0 +1,111 @@
+namespace esp_hal.gpio
+
+/// Refinement-typed ESP32-C6 GPIO pin number (valid range: GPIO0..=GPIO30).
+///
+/// Literals like `8` are proven `<= 30` at compile time with zero runtime check;
+/// out-of-range literals like `31` are rejected at compile time!
+/// Dynamic values can be validated via `Pin.check(raw)` -> `Option<Pin>`.
+pub type Pin = u8 where self <= 30
+
+/// Internal pull resistor configuration for GPIO inputs.
+@derive(Copy, Eq)
+pub enum Pull {
+    None
+    Up
+    Down
+}
+
+/// ESP32-C6 GPIO matrix simple output signal index (`SIG_GPIO_OUT_IDX = 128`).
+pub const SIG_GPIO_OUT_IDX: u32 = 128
+
+/// IO_MUX function value for GPIO on all ESP32-C6 pads (GPIO0..=GPIO30).
+pub const IO_MUX_FUNC_GPIO: u32 = 1
+
+/// Compute the `IO_MUX` register address for `pin` (`0x6009_0004 + pin * 4`).
+@inline
+pub fn io_mux_reg(pin: Pin) -> u32 {
+    esp_hal.regs.io_mux.GPIO0_REG + pin.to_u32() * 4
+}
+
+/// Compute the `GPIO_FUNCn_OUT_SEL_CFG_REG` address for `pin`.
+@inline
+pub fn func_out_sel_reg(pin: Pin) -> u32 {
+    esp_hal.regs.gpio.FUNC0_OUT_SEL_CFG_REG + pin.to_u32() * 4
+}
+
+/// Route `pin`'s IO_MUX pad to its GPIO function (`MCU_SEL = 1`).
+@inline
+pub fn select_gpio_function(pin: Pin) -> () needs { esp_hal.EspBus } {
+    let reg = io_mux_reg(pin)
+    let func_bits = IO_MUX_FUNC_GPIO << esp_hal.regs.io_mux.MCU_SEL_S
+    esp_hal.mmio.modify(reg, esp_hal.regs.io_mux.MCU_SEL_M, func_bits)
+}
+
+/// Configure `pin` as a push-pull digital output using atomic `GPIO_ENABLE_W1TS_REG`.
+pub fn enable_output(pin: Pin) -> () needs { esp_hal.EspBus } {
+    select_gpio_function(pin)
+    esp_hal.EspBus.write32(func_out_sel_reg(pin), SIG_GPIO_OUT_IDX)
+    let mask: u32 = 1u32 << pin
+    esp_hal.EspBus.write32(esp_hal.regs.gpio.ENABLE_W1TS_REG, mask)
+}
+
+/// Disable output driver on `pin` using atomic `GPIO_ENABLE_W1TC_REG`.
+@inline
+pub fn disable_output(pin: Pin) -> () needs { esp_hal.EspBus } {
+    let mask: u32 = 1u32 << pin
+    esp_hal.EspBus.write32(esp_hal.regs.gpio.ENABLE_W1TC_REG, mask)
+}
+
+/// Configure `pin` as a digital input with the requested internal pull resistor.
+pub fn enable_input(pin: Pin, pull: Pull) -> () needs { esp_hal.EspBus } {
+    disable_output(pin)
+    let reg = io_mux_reg(pin)
+    let clear = esp_hal.regs.io_mux.MCU_SEL_M | esp_hal.regs.io_mux.FUN_PU | esp_hal.regs.io_mux.FUN_PD
+    let pull_bits: u32 = match pull {
+        .None => 0
+        .Up => esp_hal.regs.io_mux.FUN_PU
+        .Down => esp_hal.regs.io_mux.FUN_PD
+    }
+    let set = (IO_MUX_FUNC_GPIO << esp_hal.regs.io_mux.MCU_SEL_S) | esp_hal.regs.io_mux.FUN_IE | pull_bits
+    esp_hal.mmio.modify(reg, clear, set)
+}
+
+/// Drive `pin` HIGH with a single atomic write to `GPIO_OUT_W1TS_REG` (`0x6009_1008`).
+@inline
+pub fn set_high(pin: Pin) -> () needs { esp_hal.EspBus } {
+    let mask: u32 = 1u32 << pin
+    esp_hal.EspBus.write32(esp_hal.regs.gpio.OUT_W1TS_REG, mask)
+}
+
+/// Drive `pin` LOW with a single atomic write to `GPIO_OUT_W1TC_REG` (`0x6009_100C`).
+@inline
+pub fn set_low(pin: Pin) -> () needs { esp_hal.EspBus } {
+    let mask: u32 = 1u32 << pin
+    esp_hal.EspBus.write32(esp_hal.regs.gpio.OUT_W1TC_REG, mask)
+}
+
+/// Drive `pin` to `high` (`true` = HIGH, `false` = LOW).
+@inline
+pub fn write(pin: Pin, high: bool) -> () needs { esp_hal.EspBus } {
+    if high { set_high(pin) } else { set_low(pin) }
+}
+
+/// Return whether `pin`'s latched output bit in `GPIO_OUT_REG` is HIGH.
+@inline
+pub fn is_output_high(pin: Pin) -> bool needs { esp_hal.EspBus } {
+    let mask: u32 = 1u32 << pin
+    (esp_hal.EspBus.read32(esp_hal.regs.gpio.OUT_REG) & mask) != 0
+}
+
+/// Atomically toggle `pin`'s output state via `OUT_W1TC_REG` / `OUT_W1TS_REG`.
+@inline
+pub fn toggle(pin: Pin) -> () needs { esp_hal.EspBus } {
+    if is_output_high(pin) { set_low(pin) } else { set_high(pin) }
+}
+
+/// Sample the current logic level of `pin` from `GPIO_IN_REG` (`0x6009_103C`).
+@inline
+pub fn read(pin: Pin) -> bool needs { esp_hal.EspBus } {
+    let mask: u32 = 1u32 << pin
+    (esp_hal.EspBus.read32(esp_hal.regs.gpio.IN_REG) & mask) != 0
+}

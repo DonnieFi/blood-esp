@@ -1,0 +1,64 @@
+namespace esp_hal.timer
+
+/// ESP32-C6 System Timer runs at 16 MHz (16 ticks per microsecond).
+pub const SYSTIMER_TICKS_PER_US: u64 = 16
+
+/// ESP32-C6 High-Performance RISC-V CPU clock frequency in MHz.
+pub const CPU_MHZ: u32 = 160
+
+/// Latch and read the 52-bit ESP32-C6 SysTimer UNIT0 counter (16 MHz).
+///
+/// Protocol per ESP32-C6 TRM:
+/// 1. Write `TIMER_UNIT0_UPDATE` (bit 30) to `SYSTIMER_UNIT0_OP_REG` (`0x6000_A004`).
+/// 2. Spin until `TIMER_UNIT0_VALUE_VALID` (bit 29) reads 1.
+/// 3. Read `SYSTIMER_UNIT0_VALUE_HI_REG` (`0x6000_A040`) and `LO_REG` (`0x6000_A044`).
+pub fn systimer_ticks() -> u64 needs { esp_hal.EspBus } {
+    esp_hal.EspBus.write32(
+        esp_hal.regs.systimer.UNIT0_OP_REG,
+        esp_hal.regs.systimer.TIMER_UNIT0_UPDATE,
+    )
+    while (esp_hal.EspBus.read32(esp_hal.regs.systimer.UNIT0_OP_REG) & esp_hal.regs.systimer.TIMER_UNIT0_VALUE_VALID) == 0 {
+        ()
+    }
+    let hi = esp_hal.EspBus.read32(esp_hal.regs.systimer.UNIT0_VALUE_HI_REG) & 0x000F_FFFF
+    let lo = esp_hal.EspBus.read32(esp_hal.regs.systimer.UNIT0_VALUE_LO_REG)
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+/// Current SysTimer uptime in microseconds (16 ticks = 1 us).
+@inline
+pub fn now_us() -> u64 needs { esp_hal.EspBus } {
+    systimer_ticks() / SYSTIMER_TICKS_PER_US
+}
+
+/// Current SysTimer uptime in milliseconds.
+@inline
+pub fn now_ms() -> u64 needs { esp_hal.EspBus } {
+    now_us() / 1000
+}
+
+/// Read the 32-bit RISC-V `mcycle` cycle counter (`EspBus.read_cycles`).
+@inline
+pub fn cycles() -> u32 needs { esp_hal.EspBus } {
+    esp_hal.EspBus.read_cycles()
+}
+
+/// Compute wrap-around-safe elapsed cycles between `start` and `end`.
+@overflow(wrap)
+@inline
+pub fn elapsed_cycles(start: u32, end: u32) -> u32 {
+    end - start
+}
+
+/// Busy-wait delay for `us` microseconds.
+@inline
+pub fn delay_us(us: u32) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.delay_us(us)
+}
+
+/// Busy-wait delay for `ms` milliseconds (chunked in 1000 us steps to avoid `u32` overflow).
+pub fn delay_ms(ms: u32) -> () needs { esp_hal.EspBus } {
+    for _ in 0..ms {
+        esp_hal.EspBus.delay_us(1000)
+    }
+}

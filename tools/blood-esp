@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""
+blood-esp — Unified Bare-Metal ESP32-C6 Toolchain CLI for Blood (blood-lang.org)
+
+Subcommands:
+  doctor   Verify installed toolchains (blood, clang RV32, llvm-link/opt/llc, rust-lld, esptool)
+  build    Compile a Blood package to native ESP32-C6 RV32IMAC ELF + flashable .bin
+  flash    Flash an ESP32-C6 .bin safely (enforces --chip esp32c6)
+  monitor  Capture live 115200-baud UART output with clean RTS reset
+  run      Build + flash + monitor in one command
+  size     Detailed Flash/IRAM/DRAM section breakdown via llvm-size
+  asm      Inspect RV32IMAC disassembly of Blood functions via llvm-objdump
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "compiler" / "ir_pipeline"))
+from retarget_rv32 import build_blood_esp32c6, find_blood_bin, find_rust_lld, parse_llvm_size  # noqa: E402
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    print("blood-esp toolchain health check:")
+    ok = True
+    checks: list[tuple[str, str | None]] = [
+        ("blood", None),
+        ("clang", shutil.which("clang")),
+        ("llvm-link", shutil.which("llvm-link")),
+        ("opt", shutil.which("opt")),
+        ("llc", shutil.which("llc")),
+        ("llvm-size", shutil.which("llvm-size")),
+        ("llvm-objdump", shutil.which("llvm-objdump")),
+        ("rust-lld/ld.lld", None),
+        ("esptool", shutil.which("esptool")),
+    ]
+    for name, path in checks:
+        try:
+            if name == "blood":
+                path = find_blood_bin()
+            elif name == "rust-lld/ld.lld":
+                path = find_rust_lld()
+        except FileNotFoundError:
+            path = None
+        if path:
+            print(f"  [OK]   {name:16s} {path}")
+        else:
+            print(f"  [MISS] {name:16s} NOT FOUND")
+            ok = False
+    return 0 if ok else 1
+
+
+def flash_bin(bin_path: Path, port: str, baud: int = 921600, offset: str = "0x10000") -> None:
+    if not port:
+        raise ValueError("Refusing to flash without explicit --port (safety guard for multi-board setups)")
+    cmd = [
+        "esptool",
+        "--chip",
+        "esp32c6",
+        "--port",
+        port,
+        "--baud",
+        str(baud),
+        "--after",
+        "hard-reset",
+        "write-flash",
+        offset,
+        str(bin_path),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def monitor_serial(port: str, timeout: float = 5.0, stop_marker: str | None = None, reset: bool = True) -> str:
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0
+        attrs[4] = termios.B115200
+        attrs[5] = termios.B115200
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+        if reset:
+            TIOCMGET, TIOCMSET = 0x5415, 0x5418
+            TIOCM_DTR, TIOCM_RTS = 0x002, 0x004
+
+            def set_lines(dtr: bool, rts: bool) -> None:
+                bits = struct.unpack("I", fcntl.ioctl(fd, TIOCMGET, struct.pack("I", 0)))[0]
+                bits = (bits | TIOCM_DTR) if dtr else (bits & ~TIOCM_DTR)
+                bits = (bits | TIOCM_RTS) if rts else (bits & ~TIOCM_RTS)
+                fcntl.ioctl(fd, TIOCMSET, struct.pack("I", bits))
+
+            set_lines(False, True)
+            time.sleep(0.05)
+            set_lines(False, False)
+
+        buf = bytearray()
+        deadline = time.time() + timeout
+        marker_b = stop_marker.encode("utf-8") if stop_marker else None
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if r:
+                chunk = os.read(fd, 4096)
+                if chunk:
+                    buf.extend(chunk)
+                    if marker_b and marker_b in buf:
+                        time.sleep(0.05)
+                        break
+        return buf.decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    stats = build_blood_esp32c6(
+        pkg_dir=Path(args.pkg_dir).resolve(),
+        entry=args.entry,
+        out_dir=Path(args.out_dir).resolve(),
+        name=args.name,
+        tiering=args.tiering,
+        opt_level=args.opt,
+        iram_patterns=args.iram_fn,
+        flash_patterns=args.flash_fn,
+        noinline_patterns=args.noinline_fn,
+        keep_ir=args.keep_ir,
+    )
+    if args.json:
+        print(json.dumps(asdict(stats), indent=2))
+    else:
+        print(f"Built {stats.entry} -> {stats.bin_path} in {stats.total_ms:.0f} ms")
+        print(f"  Stage ms: blood-ir={stats.blood_ir_ms}  retarget={stats.retarget_ms}  lto-opt={stats.lto_opt_ms}  llc+lld={stats.codegen_link_ms}")
+        print(f"  Tiering={stats.tiering} ({stats.opt_level}): IRAM hot={len(stats.hot_iram_functions)}, Flash cold={len(stats.cold_flash_functions)}")
+        print(f"  User IR traps: bounds={stats.prover_bounds_traps_in_user_ir}, overflow={stats.prover_overflow_traps_in_user_ir}")
+        for sec in (".flash.appdesc", ".flash.rodata", ".flash.text", ".iram1.text", ".dram0.data", ".dram0.bss"):
+            if sec in stats.sections:
+                print(f"  {sec:16s} {stats.sections[sec]:8d} B")
+    return 0
+
+
+def cmd_flash(args: argparse.Namespace) -> int:
+    flash_bin(Path(args.bin_path).resolve(), args.port, baud=args.baud)
+    return 0
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    out = monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=not args.no_reset)
+    sys.stdout.write(out)
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    stats = build_blood_esp32c6(
+        pkg_dir=Path(args.pkg_dir).resolve(),
+        entry=args.entry,
+        out_dir=Path(args.out_dir).resolve(),
+        name=args.name,
+        tiering=args.tiering,
+        opt_level=args.opt,
+        iram_patterns=args.iram_fn,
+        flash_patterns=args.flash_fn,
+        noinline_patterns=args.noinline_fn,
+        keep_ir=args.keep_ir,
+    )
+    print(f"Built {stats.bin_path} in {stats.total_ms:.0f} ms; flashing {args.port}...")
+    flash_bin(Path(stats.bin_path), args.port, baud=args.baud)
+    out = monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=True)
+    sys.stdout.write(out)
+    return 0
+
+
+def cmd_size(args: argparse.Namespace) -> int:
+    secs = parse_llvm_size(str(Path(args.elf_path).resolve()))
+    flash_code = secs.get(".flash.text", 0)
+    flash_ro = secs.get(".flash.appdesc", 0) + secs.get(".flash.rodata", 0)
+    iram_code = secs.get(".iram1.text", 0)
+    dram_static = secs.get(".dram0.data", 0) + secs.get(".dram0.bss", 0)
+    print(f"ELF: {args.elf_path}")
+    print(f"  Flash .text   : {flash_code:8d} B")
+    print(f"  Flash .rodata : {flash_ro:8d} B")
+    print(f"  IRAM  .text   : {iram_code:8d} B")
+    print(f"  Total Code    : {flash_code + iram_code:8d} B")
+    print(f"  Static SRAM   : {dram_static:8d} B (.data={secs.get('.dram0.data', 0)} + .bss={secs.get('.dram0.bss', 0)})")
+    return 0
+
+
+def cmd_asm(args: argparse.Namespace) -> int:
+    out = subprocess.check_output(["llvm-objdump", "-d", str(Path(args.elf_path).resolve())], text=True)
+    if not args.filter:
+        sys.stdout.write(out)
+        return 0
+    printing = False
+    for line in out.splitlines():
+        if line.endswith(">:"):
+            printing = args.filter in line
+        if printing:
+            print(line)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="blood-esp", description="Bare-metal ESP32-C6 toolchain for Blood")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="Check installed Blood/LLVM/esptool dependencies")
+
+    def add_build_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("pkg_dir", help="Blood package directory")
+        p.add_argument("entry", help="Entry symbol (e.g. blinky.main)")
+        p.add_argument("-o", "--out-dir", default="build", help="Output directory")
+        p.add_argument("--name", default="firmware", help="Output artifact base name")
+        p.add_argument("--tiering", choices=["auto", "flash", "iram"], default="auto")
+        p.add_argument("--opt", choices=["O3", "O2", "Os", "Oz"], default="O3")
+        p.add_argument("--iram-fn", action="append", default=[])
+        p.add_argument("--flash-fn", action="append", default=[])
+        p.add_argument("--noinline-fn", action="append", default=[])
+        p.add_argument("--keep-ir", action="store_true")
+        p.add_argument("--json", action="store_true")
+
+    pb = sub.add_parser("build", help="Compile Blood package to ESP32-C6 RV32IMAC ELF + .bin")
+    add_build_flags(pb)
+
+    pf = sub.add_parser("flash", help="Flash ESP32-C6 .bin to 0x10000")
+    pf.add_argument("bin_path")
+    pf.add_argument("--port", required=True, help="Explicit ESP32-C6 serial port (e.g. /dev/serial/by-id/...)")
+    pf.add_argument("--baud", type=int, default=921600)
+
+    pm = sub.add_parser("monitor", help="Capture 115200-baud UART output")
+    pm.add_argument("--port", required=True)
+    pm.add_argument("--timeout", type=float, default=5.0)
+    pm.add_argument("--stop-marker", default=None)
+    pm.add_argument("--no-reset", action="store_true")
+
+    pr = sub.add_parser("run", help="Build, flash, and monitor ESP32-C6")
+    add_build_flags(pr)
+    pr.add_argument("--port", required=True)
+    pr.add_argument("--baud", type=int, default=921600)
+    pr.add_argument("--timeout", type=float, default=5.0)
+    pr.add_argument("--stop-marker", default=None)
+
+    ps = sub.add_parser("size", help="Summarize ELF Flash/IRAM/SRAM footprint")
+    ps.add_argument("elf_path")
+
+    pa = sub.add_parser("asm", help="Disassemble RV32IMAC functions from ELF")
+    pa.add_argument("elf_path")
+    pa.add_argument("--filter", default=None, help="Filter function names by substring")
+
+    args = ap.parse_args()
+    handlers = {
+        "doctor": cmd_doctor,
+        "build": cmd_build,
+        "flash": cmd_flash,
+        "monitor": cmd_monitor,
+        "run": cmd_run,
+        "size": cmd_size,
+        "asm": cmd_asm,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

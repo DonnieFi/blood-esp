@@ -1,0 +1,126 @@
+namespace esp_hal.spi
+
+/// SPI clock polarity / phase mode.
+@derive(Copy, Eq)
+pub enum Mode {
+    Mode0
+    Mode1
+    Mode2
+    Mode3
+}
+
+/// ESP32-C6 GPSPI2 (`0x6008_1000`) master configuration.
+@derive(Copy, Eq)
+pub struct Config {
+    pub mode: Mode = .Mode0
+    pub clock_div_pre: u32 = 0
+    pub clock_cnt_n: u32 = 7
+}
+
+priv fn pack_clock_reg(cfg: Config) -> u32 {
+    let pre = cfg.clock_div_pre & esp_hal.regs.gpspi2.CLKDIV_PRE_V
+    let cnt_n = cfg.clock_cnt_n & esp_hal.regs.gpspi2.CLKCNT_N_V
+    let cnt_h = (cnt_n / 2) & esp_hal.regs.gpspi2.CLKCNT_H_V
+    let cnt_l = cnt_n & esp_hal.regs.gpspi2.CLKCNT_L_V
+    (pre << esp_hal.regs.gpspi2.CLKDIV_PRE_S)
+        | (cnt_n << esp_hal.regs.gpspi2.CLKCNT_N_S)
+        | (cnt_h << esp_hal.regs.gpspi2.CLKCNT_H_S)
+        | (cnt_l << esp_hal.regs.gpspi2.CLKCNT_L_S)
+}
+
+/// Initialize ESP32-C6 GPSPI2 (`0x6008_1000`) in bare-metal master mode.
+pub fn init_master(cfg: Config) -> () needs { esp_hal.EspBus } {
+    // Enable GPSPI2 peripheral clock and active master clock
+    let clk_gate = esp_hal.regs.gpspi2.CLK_EN | esp_hal.regs.gpspi2.MST_CLK_ACTIVE | esp_hal.regs.gpspi2.MST_CLK_SEL
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CLK_GATE_REG, clk_gate)
+
+    // Ensure master mode (clear SLAVE_MODE)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.SLAVE_REG, 0)
+
+    // Configure SPI bit clock divider
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CLOCK_REG, pack_clock_reg(cfg))
+
+    // Configure CPOL (MISC_REG.CK_IDLE_EDGE) and CPHA (USER_REG.CK_OUT_EDGE)
+    let cpol_high = cfg.mode is .Mode2 | .Mode3
+    let cpha_high = cfg.mode is .Mode1 | .Mode3
+    let misc_val: u32 = if cpol_high { esp_hal.regs.gpspi2.CK_IDLE_EDGE } else { 0 }
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MISC_REG, misc_val)
+
+    let cpha_bit: u32 = if cpha_high { esp_hal.regs.gpspi2.CK_OUT_EDGE } else { 0 }
+    let user_val = esp_hal.regs.gpspi2.DOUTDIN | esp_hal.regs.gpspi2.USR_MOSI | esp_hal.regs.gpspi2.USR_MISO | cpha_bit
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.USER_REG, user_val)
+
+    // Reset FIFOs and clear DMA flags
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, esp_hal.regs.gpspi2.DMA_AFIFO_RST | esp_hal.regs.gpspi2.RX_AFIFO_RST)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, 0)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_INT_CLR_REG, 0xFFFF_FFFF)
+
+    // Synchronize config registers into the SPI clock domain
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.UPDATE)
+}
+
+/// Perform a blocking full-duplex polled transfer of `bit_len` bits (1..=32) via `SPI_W0_REG`.
+pub fn transfer_word(tx_word: u32, bit_len: u32) -> u32
+    needs { esp_hal.EspBus }
+    requires bit_len >= 1 && bit_len <= 32
+{
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MS_DLEN_REG, bit_len - 1)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.W0_REG, tx_word)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.UPDATE)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
+    while (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.USR) != 0 {
+        ()
+    }
+    esp_hal.EspBus.read32(esp_hal.regs.gpspi2.W0_REG)
+}
+
+/// Perform a blocking full-duplex single-byte SPI transfer.
+@inline
+pub fn transfer_byte(tx: u8) -> u8 needs { esp_hal.EspBus } {
+    (transfer_word(tx.to_u32(), 8) & 0xFF).to_u8()
+}
+
+/// Transmit up to 16 32-bit words (64 bytes) using the GPSPI2 hardware buffer `W0..W15`.
+pub fn write_words(words: [u32]) -> ()
+    needs { esp_hal.EspBus }
+    requires words.len() >= 1 && words.len() <= 16
+{
+    for i in 0..words.len() {
+        let reg = esp_hal.regs.gpspi2.W0_REG + (i.to_u32() * 4)
+        esp_hal.EspBus.write32(reg, words[i])
+    }
+    let total_bits = words.len().to_u32() * 32
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MS_DLEN_REG, total_bits - 1)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.UPDATE)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
+    while (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.USR) != 0 {
+        ()
+    }
+}
+
+/// Start a GPSPI2 DMA TX transfer backed by a Blood `linear DmaTransfer`.
+///
+/// The returned `DmaTransfer` CANNOT be dropped or forgotten — the caller must
+/// pass it to `esp_hal.dma.wait_complete(move tx)` or `esp_hal.dma.cancel(move tx)`.
+pub fn start_dma_tx(
+    channel: esp_hal.dma.Channel,
+    desc_addr: u32,
+    byte_len: u32,
+) -> esp_hal.dma.DmaTransfer
+    needs { esp_hal.EspBus }
+    requires byte_len >= 1 && byte_len <= 4092
+{
+    // Reset TX AFIFO and enable SPI DMA TX
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, esp_hal.regs.gpspi2.DMA_AFIFO_RST)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, esp_hal.regs.gpspi2.DMA_TX_ENA)
+
+    // Configure MOSI-only DMA transfer length in bits
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MS_DLEN_REG, (byte_len * 8) - 1)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.USER_REG, esp_hal.regs.gpspi2.USR_MOSI)
+
+    // Start GDMA channel targeting PERIPH_SPI2 before kicking SPI_USR
+    let tx = esp_hal.dma.start_spi_tx(channel, desc_addr, byte_len)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.UPDATE)
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
+    tx
+}

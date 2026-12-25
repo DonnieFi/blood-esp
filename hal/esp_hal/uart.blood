@@ -1,0 +1,118 @@
+namespace esp_hal.uart
+
+/// Write a single byte to the ESP32-C6 console UART (zero heap allocations).
+@inline
+pub fn putc(ch: u8) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.uart_putc(ch)
+}
+
+/// Write a raw byte slice over UART (zero heap allocations).
+pub fn write_bytes(bytes: [u8]) -> () needs { esp_hal.EspBus } {
+    for i in 0..bytes.len() {
+        esp_hal.EspBus.uart_putc(bytes[i])
+    }
+}
+
+/// Write a UTF-8 string slice over UART (zero heap allocations).
+pub fn write_str(s: str) -> () needs { esp_hal.EspBus } {
+    let bytes: [u8] = s
+    write_bytes(bytes)
+}
+
+/// Write a string followed by CRLF (`\r\n`) over UART (zero heap allocations).
+pub fn write_line(s: str) -> () needs { esp_hal.EspBus } {
+    write_str(s)
+    esp_hal.EspBus.uart_putc('\r')
+    esp_hal.EspBus.uart_putc('\n')
+}
+
+/// Write an unsigned 32-bit integer in base 10 using a stack-only buffer (zero heap allocations).
+pub fn write_u32(val: u32) -> () needs { esp_hal.EspBus } {
+    if val == 0 {
+        esp_hal.EspBus.uart_putc('0')
+        return
+    }
+    let digits: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let len: u64 = 0
+    let n: u32 = val
+    while n > 0 {
+        let d = (n % 10).to_u8()
+        digits[len] = '0' + d
+        len += 1
+        n /= 10
+    }
+    let i: u64 = len
+    while i > 0 {
+        i -= 1
+        esp_hal.EspBus.uart_putc(digits[i])
+    }
+}
+
+/// Write a signed 32-bit integer in base 10 using a stack-only buffer (zero heap allocations).
+pub fn write_i32(val: i32) -> () needs { esp_hal.EspBus } {
+    if val < 0 {
+        esp_hal.EspBus.uart_putc('-')
+        // Handle i32.MIN (-2147483648) without signed overflow
+        if val == std.i32.MIN {
+            write_str("2147483648")
+            return
+        }
+        write_u32((0 - val).to_u32())
+    } else {
+        write_u32(val.to_u32())
+    }
+}
+
+/// Write an unsigned 64-bit integer in base 10 using a stack-only buffer (zero heap allocations).
+pub fn write_u64(val: u64) -> () needs { esp_hal.EspBus } {
+    if val == 0 {
+        esp_hal.EspBus.uart_putc('0')
+        return
+    }
+    let digits: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let len: u64 = 0
+    let n: u64 = val
+    while n > 0 {
+        let d = (n % 10).to_u8()
+        digits[len] = '0' + d
+        len += 1
+        n /= 10
+    }
+    let i: u64 = len
+    while i > 0 {
+        i -= 1
+        esp_hal.EspBus.uart_putc(digits[i])
+    }
+}
+
+priv fn hex_nibble(nib: u8) -> u8 {
+    let v = nib & 0x0F
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// Write an 8-bit value as 2 uppercase hex digits (no `0x` prefix; zero heap allocations).
+pub fn write_hex8(val: u8) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.uart_putc(hex_nibble(val >> 4))
+    esp_hal.EspBus.uart_putc(hex_nibble(val))
+}
+
+/// Write a 32-bit value formatted as `0xXXXXXXXX` (uppercase hex; zero heap allocations).
+pub fn write_hex32(val: u32) -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.uart_putc('0')
+    esp_hal.EspBus.uart_putc('x')
+    let shift: u32 = 28
+    for _ in 0..8 {
+        let nib = ((val >> shift) & 0x0F).to_u8()
+        esp_hal.EspBus.uart_putc(hex_nibble(nib))
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+}
+
+/// Read the current UART0 TX FIFO byte count from `UART0_STATUS_REG`.
+@inline
+pub fn uart0_tx_fifo_count() -> u32 needs { esp_hal.EspBus } {
+    let st = esp_hal.EspBus.read32(esp_hal.regs.uart0.STATUS_REG)
+    (st & esp_hal.regs.uart0.TXFIFO_CNT_M) >> esp_hal.regs.uart0.TXFIFO_CNT_S
+}

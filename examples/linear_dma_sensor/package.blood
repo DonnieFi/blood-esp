@@ -1,0 +1,9 @@
+Package {
+    name: "linear_dma_sensor"
+    version: "0.1.0"
+    entry: "linear_dma_sensor.main"
+    caps: []
+    deps: [
+        Dep { name: "esp_hal", source: .Path { path: "../../hal/esp_hal" }, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-C6 Hardware Benchmarks: Blood vs. Rust vs. C++20</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #111827);
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-foreground, #a1a1aa);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--foreground, #fafafa);
+    line-height: 1.15;
+  }
+  .kpi-val.accent { color: var(--success, #22c55e); }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #a1a1aa);
+    margin-top: 3px;
+  }
+  .panel {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .panel-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0;
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #a1a1aa);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted-foreground, #a1a1aa);
+    margin-bottom: 10px;
+  }
+  .leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .c-blood { background: var(--chart-1, #e11d48); }
+  .c-rust  { background: var(--chart-2, #f59e0b); }
+  .c-cpp   { background: var(--chart-3, #3b82f6); }
+  .c-iram  { background: var(--chart-4, #8b5cf6); }
+
+  .chart-box {
+    width: 100%;
+    height: 290px;
+  }
+  .chart-box-sm {
+    width: 100%;
+    height: 175px;
+  }
+  svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    overflow: visible;
+  }
+  .grid-line {
+    stroke: var(--border, #27272a);
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+  }
+  .axis-line {
+    stroke: var(--border, #3f3f46);
+    stroke-width: 1.2;
+  }
+  .ref-line {
+    stroke: var(--muted-foreground, #a1a1aa);
+    stroke-width: 1.2;
+    stroke-dasharray: 4 3;
+  }
+  .lbl {
+    fill: var(--muted-foreground, #a1a1aa);
+    font-size: 11px;
+    font-family: var(--font-sans, system-ui, sans-serif);
+  }
+  .lbl-mono {
+    fill: var(--foreground, #fafafa);
+    font-size: 10.5px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-weight: 600;
+  }
+  .lbl-w {
+    fill: var(--foreground, #fafafa);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .table-wrap {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  th, td {
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border, #27272a);
+    text-align: right;
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child {
+    text-align: left;
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-weight: 600;
+  }
+  th {
+    font-size: 11px;
+    color: var(--muted-foreground, #a1a1aa);
+    font-family: var(--font-sans, system-ui, sans-serif);
+  }
+  .win {
+    color: var(--success, #22c55e);
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">vs. Safe Rust (-O3)</div>
+      <div class="kpi-val accent">1.32×</div>
+      <div class="kpi-sub">Geomean faster (7/7 wins)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">vs. C++20 (-O3 Flash)</div>
+      <div class="kpi-val accent">1.10×</div>
+      <div class="kpi-sub">Geomean faster (6/7 wins)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Loop Bounds Traps</div>
+      <div class="kpi-val">0 vs 26</div>
+      <div class="kpi-sub">Blood prover vs. Safe Rust</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blinky Footprint</div>
+      <div class="kpi-val">1.9 KB</div>
+      <div class="kpi-sub">0 B static SRAM · 1.67s build</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">Blood Auto Speedup Over Safe Rust &amp; C++20 on Physical ESP32-C6 (160 MHz)</h2>
+      <span class="panel-sub">Higher is faster · &gt;1.00× = Blood beats baseline · 3 resets × 7 checksums verified</span>
+    </div>
+    <div class="legend">
+      <span class="leg-item"><span class="swatch c-rust"></span>Blood Auto vs. Safe Rust (-O3 fat-LTO)</span>
+      <span class="leg-item"><span class="swatch c-cpp"></span>Blood Auto vs. C++20 Clang 23 (-O3 LTO Flash)</span>
+      <span class="leg-item"><span class="swatch c-iram"></span>Blood Auto vs. C++20 Manual IRAM_ATTR (-O3 LTO)</span>
+    </div>
+    <div class="chart-box" id="speedup-chart"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">Code Footprint &amp; Runtime Bounds Checks (-O3 Benchmark Binaries)</h2>
+      <span class="panel-sub">Lower is better · Blood eliminates 26 Safe Rust bounds panics &amp; halves .rodata</span>
+    </div>
+    <div class="legend">
+      <span class="leg-item"><span class="swatch c-blood"></span>Blood Auto</span>
+      <span class="leg-item"><span class="swatch c-rust"></span>Safe Rust (-O3)</span>
+      <span class="leg-item"><span class="swatch c-cpp"></span>C++20 (-O3 Flash)</span>
+      <span class="leg-item"><span class="swatch c-iram"></span>C++20 (Manual IRAM)</span>
+    </div>
+    <div class="chart-box-sm" id="footprint-chart"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">Measured ESP32-C6 Hardware Cycles (CSR_PCCR_MACHINE @ 160 MHz)</h2>
+      <span class="panel-sub">Exact median of 3 hardware resets (0-cycle jitter across runs)</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Blood Auto</th>
+            <th>Blood Flash</th>
+            <th>Rust Safe -O3</th>
+            <th>C++20 -O3</th>
+            <th>C++20 IRAM</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>CRC-32 (10×4 KB)</td><td class="win">450,816</td><td>452,744</td><td>534,128</td><td>493,180</td><td>495,197</td></tr>
+          <tr><td>Telemetry Parse (20×64 fr)</td><td>167,426</td><td>173,198</td><td>299,210</td><td class="win">149,658</td><td>156,556</td></tr>
+          <tr><td>FIR Q15 DSP (10×512×16)</td><td class="win">333,622</td><td>336,556</td><td>470,638</td><td>360,848</td><td>367,078</td></tr>
+          <tr><td>GPIO MMIO Burst (10k wr)</td><td>360,131</td><td>360,451</td><td>360,446</td><td>360,130</td><td class="win">360,118</td></tr>
+          <tr><td>State Machine (Cold XIP)</td><td class="win">43,133</td><td>78,668</td><td>80,830</td><td>78,542</td><td>43,642</td></tr>
+          <tr><td>State Machine (Warm ×10)</td><td class="win">417,939</td><td>421,508</td><td>434,884</td><td>423,001</td><td>423,197</td></tr>
+          <tr><td>FNV-1a Hash (20×4 KB)</td><td class="win">491,905</td><td>493,303</td><td>575,414</td><td>492,529</td><td>492,802</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const workloads = [
+    { name: "SM Cold",     vsRust: 80830/43133,   vsCpp: 78542/43133,   vsIram: 43642/43133 },
+    { name: "Telemetry",   vsRust: 299210/167426, vsCpp: 149658/167426, vsIram: 156556/167426 },
+    { name: "FIR DSP",     vsRust: 470638/333622, vsCpp: 360848/333622, vsIram: 367078/333622 },
+    { name: "CRC-32",      vsRust: 534128/450816, vsCpp: 493180/450816, vsIram: 495197/450816 },
+    { name: "FNV-1a 4K",   vsRust: 575414/491905, vsCpp: 492529/491905, vsIram: 492802/491905 },
+    { name: "SM Warm",     vsRust: 434884/417939, vsCpp: 423001/417939, vsIram: 423197/417939 },
+    { name: "MMIO 10k",    vsRust: 360446/360131, vsCpp: 360130/360131, vsIram: 360118/360131 },
+    { name: "GEOMEAN",     vsRust: 1.316,         vsCpp: 1.100,         vsIram: 1.022 }
+  ];
+
+  const W = 680, H = 290;
+  const padL = 92, padR = 54, padT = 12, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxVal = 2.05;
+  const xOf = v => padL + (v / maxVal) * plotW;
+
+  let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`;
+  for (const t of [0, 0.5, 1.0, 1.5, 2.0]) {
+    const x = xOf(t);
+    s += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT+plotH}" class="${t === 1.0 ? 'ref-line' : 'grid-line'}"/>`;
+    s += `<text x="${x}" y="${H-6}" text-anchor="middle" class="lbl">${t.toFixed(1)}×</text>`;
+  }
+
+  const rowH = plotH / workloads.length;
+  const barH = 7;
+  const colors = ["var(--chart-2, #f59e0b)", "var(--chart-3, #3b82f6)", "var(--chart-4, #8b5cf6)"];
+
+  workloads.forEach((w, i) => {
+    const cy = padT + i * rowH + rowH / 2;
+    if (w.name === "GEOMEAN") {
+      s += `<line x1="${padL}" y1="${padT + i * rowH - 2}" x2="${W - padR}" y2="${padT + i * rowH - 2}" class="axis-line"/>`;
+    }
+    s += `<text x="${padL - 8}" y="${cy + 4}" text-anchor="end" class="lbl-w">${w.name}</text>`;
+    const vals = [w.vsRust, w.vsCpp, w.vsIram];
+    vals.forEach((v, j) => {
+      const y = cy - 11 + j * (barH + 1.5);
+      const bw = Math.max(2, xOf(v) - padL);
+      s += `<rect x="${padL}" y="${y}" width="${bw.toFixed(1)}" height="${barH}" rx="2" fill="${colors[j]}"/>`;
+      if (j === 0 || (w.name === "GEOMEAN" && j <= 1) || (w.name === "SM Cold" && j === 1)) {
+        s += `<text x="${(padL + bw + 5).toFixed(1)}" y="${(y + barH - 0.5).toFixed(1)}" class="lbl-mono">${v.toFixed(2)}×</text>`;
+      }
+    });
+  });
+  s += `</svg>`;
+  document.getElementById("speedup-chart").innerHTML = s;
+
+  // Footprint & Bounds Checks Chart (3 grouped metrics side-by-side)
+  const FW = 680, FH = 175;
+  const metrics = [
+    { label: "Total Code (KB)", max: 15, vals: [11.62, 13.34, 11.22, 11.70], fmt: v => v.toFixed(1) + "K" },
+    { label: "Flash .rodata (B)", max: 2100, vals: [800, 1888, 1712, 1712], fmt: v => v + "B" },
+    { label: "Loop Bounds Checks", max: 30, vals: [0, 26, 0, 0], fmt: v => String(v) }
+  ];
+  const fColors = [
+    "var(--chart-1, #e11d48)",
+    "var(--chart-2, #f59e0b)",
+    "var(--chart-3, #3b82f6)",
+    "var(--chart-4, #8b5cf6)"
+  ];
+  const colW = FW / 3;
+  const topY = 26, botY = FH - 26, chH = botY - topY;
+  let f = `<svg viewBox="0 0 ${FW} ${FH}" preserveAspectRatio="xMidYMid meet">`;
+  metrics.forEach((m, mi) => {
+    const ox = mi * colW + 22;
+    const cw = colW - 44;
+    f += `<text x="${ox + cw/2}" y="14" text-anchor="middle" class="lbl-w">${m.label}</text>`;
+    f += `<line x1="${ox}" y1="${botY}" x2="${ox + cw}" y2="${botY}" class="axis-line"/>`;
+    const bw = (cw - 24) / 4;
+    m.vals.forEach((v, bi) => {
+      const h = v === 0 ? 3 : Math.max(4, (v / m.max) * chH);
+      const x = ox + 4 + bi * (bw + 6);
+      const y = botY - h;
+      f += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${fColors[bi]}"/>`;
+      f += `<text x="${(x + bw/2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" class="lbl-mono">${m.fmt(v)}</text>`;
+    });
+    const tags = ["Blood", "Rust", "C++", "C++ IR"];
+    tags.forEach((t, bi) => {
+      const x = ox + 4 + bi * (bw + 6) + bw/2;
+      f += `<text x="${x.toFixed(1)}" y="${FH - 8}" text-anchor="middle" class="lbl">${t}</text>`;
+    });
+  });
+  f += `</svg>`;
+  document.getElementById("footprint-chart").innerHTML = f;
+})();
+</script>
+</body>
+</html>

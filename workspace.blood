@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "pac/esp32c6"
+        "hal/esp_hal"
+        "examples/blinky"
+        "examples/iram_hot_cold"
+        "examples/linear_dma_sensor"
+        "bench/blood_bench"
+    ]
+}

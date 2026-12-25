@@ -1,0 +1,639 @@
+From 6d73dfaee4fec9b7b61485ad8aead66f537e4728 Mon Sep 17 00:00:00 2001
+From: Blood ESP Upstream Engineer <blood-esp@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:27:36 +0300
+Subject: [PATCH 2/2] llvm: add embedded freestanding runtime and RVC align 2
+ loop placement
+
+When targeting bare-metal embedded RISC-V32 targets (ESP32-C3/C6/P4):
+- Add loop_align_for(target, looped) emitting 'align 2' (RVC compressed
+  code density) instead of 'align 64' on embedded freestanding targets,
+  wired through shard_finish (push_ir_fn_def_for, push_ir_glue_def_for),
+  export wrappers, and callback trampolines while preserving 'align 64'
+  byte-for-byte on desktop/Wasm targets.
+- Enable compact freestanding trap sites (@__blood_trap_*_id) for all
+  freestanding targets in Release mode.
+- Add compiler/llvm/runtime/embedded.blood emitting a minimal bare-metal
+  freestanding runtime (~144 B static state, zero 202 KiB host slab cache,
+  zero WASI/POSIX libc assumptions, zero align 64) routing all traps to
+  external board hook @__blood_embedded_trap(i32 kind, i32 fn_id, i32 expr_id).
+- Add compiler/llvm/llvm_riscv32_tests.blood covering target profiles,
+  CAbi.RiscVIlp32 aggregate classification, IR emission, embedded runtime,
+  and live llc RV32IMAC object compilation.
+---
+ compiler/llvm/body/wasm.blood           |   4 +-
+ compiler/llvm/ffi/trampoline_emit.blood |   2 +-
+ compiler/llvm/ir.blood                  |  44 ++++-
+ compiler/llvm/llvm_riscv32_tests.blood  | 212 ++++++++++++++++++++++
+ compiler/llvm/llvm_unit_rt.blood        |   2 +
+ compiler/llvm/runtime/embedded.blood    | 224 ++++++++++++++++++++++++
+ compiler/llvm/unit/export.blood         |   2 +-
+ 7 files changed, 477 insertions(+), 13 deletions(-)
+ create mode 100644 compiler/llvm/llvm_riscv32_tests.blood
+ create mode 100644 compiler/llvm/runtime/embedded.blood
+
+diff --git a/compiler/llvm/body/wasm.blood b/compiler/llvm/body/wasm.blood
+index 253ad75..39df212 100644
+--- a/compiler/llvm/body/wasm.blood
++++ b/compiler/llvm/body/wasm.blood
+@@ -2,9 +2,9 @@
+ /// Records host-export allocation demands for wasm32 library and host-export units.
+ namespace compiler;
+ 
+-/// Whether freestanding wasm32 Release compacts trap sites into immediate `(fn_id_u32, expr_id)`.
++/// Whether freestanding 32-bit Release compacts trap sites into immediate `(fn_id_u32, expr_id)`.
+ priv fn wasm_compact_traps_on(target: LlvmTarget, mode: LocateMode) -> bool {
+-    target is LlvmTarget.Wasm32Unknown && mode is LocateMode.Off
++    target_is_freestanding(target) && mode is LocateMode.Off
+ }
+ 
+ priv struct WasmCompactSite { fn_id: u32, tag: u32, expr_text: str }
+diff --git a/compiler/llvm/ffi/trampoline_emit.blood b/compiler/llvm/ffi/trampoline_emit.blood
+index a381e6f..345eef7 100644
+--- a/compiler/llvm/ffi/trampoline_emit.blood
++++ b/compiler/llvm/ffi/trampoline_emit.blood
+@@ -375,7 +375,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo,
+     for b in backs { body.push(b) }
+     let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, value_ty, value)?
+     let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if cb_uw_eh { " personality ptr @__objc_personality_v0" } else { "" }
+-    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body"
++    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align_for(target, t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body"
+     tramp_arena_restore(mut out, m, flags)
+     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
+     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
+diff --git a/compiler/llvm/ir.blood b/compiler/llvm/ir.blood
+index 0daf44e..246eca4 100644
+--- a/compiler/llvm/ir.blood
++++ b/compiler/llvm/ir.blood
+@@ -74,15 +74,16 @@ priv fn push_ir_placement(mut out: str, placement: FnPlacement, cold: bool) {
+ }
+ 
+ /// The definition's text. `placed` asks for its place in a shard: `placement`'s attributes
+-/// (`cold minsize`), and `align 64` (`sh_addralign = 64`) when the body loops, so a hot loop
+-/// never straddles a cache line across unrelated edits. A `@cold` body is not hot, so it keeps the
+-/// default alignment. An `available_externally` copy is never placed: it emits no code.
+-priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement) {
++/// (`cold minsize`), and loop alignment (`align 64` on desktop/Wasm targets, `align 2` on
++/// embedded freestanding RISC-V for RVC code density) when the body loops. A `@cold` body is
++/// not hot, so it keeps the default alignment. An `available_externally` copy is never placed:
++/// it emits no code.
++priv fn push_ir_fn_def_with_align(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement, loop_align_word: str) {
+     out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") "); out.push(d.attrs)
+     if d.cold { out.push("cold noinline ") }
+     if placed && !(d.linkage is IrLinkage.AvailableExternally) {
+         push_ir_placement(mut out, placement, d.cold)
+-        if d.looped && !d.cold { out.push("align 64 ") }
++        if d.looped && !d.cold { out.push(loop_align_word) }
+     }
+     if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
+     out.push(d.dbg); out.push(" {\n")
+@@ -91,6 +92,14 @@ priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlac
+     out.push(d.body)
+ }
+ 
++priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement) {
++    push_ir_fn_def_with_align(mut out, d, placed, placement, "align 64 ")
++}
++
++priv fn push_ir_fn_def_for(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement, target: LlvmTarget) {
++    push_ir_fn_def_with_align(mut out, d, placed, placement, loop_align_for(target, true))
++}
++
+ priv fn ir_fn_text(d: IrFnDef, placed: bool, placement: FnPlacement) -> str {
+     let out: str = ""
+     push_ir_fn_def(mut out, d, placed, placement)
+@@ -167,20 +176,30 @@ priv fn ir_glue_render_sig(d: IrGlueDef, names: AbiNames, emit: |str| -> () from
+ /// Emit the definition's exact byte chunks, in order, to `emit`: [[push_ir_glue_def]] appends
+ /// them to text and [[ir_glue_update_blake3]] feeds them to BLAKE3, so both share one formatter.
+ /// (`@inline` is omitted because the compiler rejects `@inline` on a multi-site stack-closure parameter.)
+-priv fn ir_glue_render(d: IrGlueDef, emit: |str| -> () from {}) {
++priv fn ir_glue_render_with(d: IrGlueDef, loop_align_word: str, emit: |str| -> () from {}) {
+     emit(match d.linkage { IrGlueLinkage.LinkonceOdr => "define linkonce_odr hidden ", IrGlueLinkage.WeakOdr => "define weak_odr hidden " })
+     ir_glue_render_sig(d, AbiNames.Definition, emit)
+-    if d.linkage is IrGlueLinkage.WeakOdr && d.looped { emit("align 64 ") }
++    if d.linkage is IrGlueLinkage.WeakOdr && d.looped { emit(loop_align_word) }
+     emit(if d.comdat { "#0 comdat {\n" } else { "#0 {\n" })
+     emit(d.body)
+ }
+ 
++priv fn ir_glue_render(d: IrGlueDef, emit: |str| -> () from {}) {
++    ir_glue_render_with(d, "align 64 ", emit)
++}
++
+ /// The definition's text. A `WeakOdr` copy whose body loops takes `align 64`, as a placed
+ /// Blood function does; a `LinkonceOdr` copy is never placed.
+ pub fn push_ir_glue_def(mut out: str, d: IrGlueDef) {
+     ir_glue_render(d, |chunk: str| { out.push(chunk) })
+ }
+ 
++/// Target-aware glue definition rendering: embedded freestanding targets use compact RVC
++/// alignment (`align 2`) instead of `align 64`.
++pub fn push_ir_glue_def_for(mut out: str, d: IrGlueDef, target: LlvmTarget) {
++    ir_glue_render_with(d, loop_align_for(target, true), |chunk: str| { out.push(chunk) })
++}
++
+ pub fn ir_glue_text(d: IrGlueDef) -> str {
+     let out: str = ""
+     push_ir_glue_def(mut out, d)
+@@ -288,6 +307,13 @@ pub fn text_def_row(sym: str, move text: str, local: bool) -> EmitRow {
+ /// default alignment: a blanket 64-byte entry cost 677 KB of `int3` padding.
+ pub fn loop_align(looped: bool) -> str { if looped { "align 64 " } else { "" } }
+ 
++/// Target-aware loop alignment for function headers: embedded freestanding RISC-V targets use
++/// `align 2` to preserve 16-bit RVC compressed code density instead of `align 64` cache-line pads.
++pub fn loop_align_for(target: LlvmTarget, looped: bool) -> str {
++    if !looped { return "" }
++    if target_is_embedded_freestanding(target) { "align 2 " } else { "align 64 " }
++}
++
+ /// A declaration of `sym` its writer states: a compiler-owned runtime function or intrinsic
+ /// ([[DeclKind.RuntimeFn]]), a user `extern` function ([[DeclKind.UserFn]]), an `@c_symbol`
+ /// address placeholder ([[DeclKind.SymbolAddr]]), or an external global
+@@ -947,9 +973,9 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
+         let kind = tag & 3u64
+         let idx = tag >> 2u64
+         if kind == 1u64 {
+-            push_ir_fn_def(mut out, fvals[idx], true, shard_placement(fkeys[idx]))
++            push_ir_fn_def_for(mut out, fvals[idx], true, shard_placement(fkeys[idx]), target)
+         } else if kind == 2u64 {
+-            push_ir_glue_def(mut out, gvals[idx])
++            push_ir_glue_def_for(mut out, gvals[idx], target)
+         } else {
+             out.push(rvals[idx])
+         }
+diff --git a/compiler/llvm/llvm_riscv32_tests.blood b/compiler/llvm/llvm_riscv32_tests.blood
+new file mode 100644
+index 0000000..3932b52
+--- /dev/null
++++ b/compiler/llvm/llvm_riscv32_tests.blood
+@@ -0,0 +1,212 @@
++/// Bare-metal RISC-V32 (ESP32-C3 / ESP32-C6 / ESP32-P4) compiler & LLVM IR tests:
++/// - Target profile, triple/alias parsing, datalayout, PtrWidth.B32, CAbi.RiscVIlp32,
++///   TargetRuntime.EmbeddedFreestanding, and RV32 volatile width rules
++/// - Loop alignment (`align 2` for RVC density on embedded RISC-V32, zero `align 64` bloat,
++///   while host x86-64/AArch64 retain `align 64`)
++/// - Compact freestanding trap sites (`@__blood_trap_*_id`) and compact blame IDs
++/// - Minimal embedded freestanding runtime (`unit_rt_ir`): calls external `@__blood_embedded_trap`,
++///   omits 202 KiB host slab cache and WASI/POSIX libc assumptions
++/// - Live `llc` RISC-V32 object compilation gate when `llc` is installed.
++namespace compiler;
++
++priv fn rv32_find_llc() -> str needs { std.os.Libc } {
++    for cand in ["/usr/bin/llc", "llc", "/usr/bin/llc-23", "llc-23"] {
++        if wasm_tool_works(cand, "--version") { return cand.clone() }
++    }
++    ""
++}
++
++priv fn rv32_judge_llc(llc: str, triple: str, mattr: str, what: str, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
++    let dir = std.os.temp_dir("/tmp", "blood-rv32-judge")?
++    defer { std.os.remove_all(dir) ?? () }
++    let in_path = "$dir/$what.ll"
++    let out_path = "$dir/$what.o"
++    shard_test_write(in_path.clone(), ir)?
++    let cmd = std.sys.command(llc)
++    for a in ["-mtriple=$triple", "-mattr=$mattr", "-O2", "-filetype=obj", in_path, "-o", out_path] {
++        std.sys.arg(mut cmd, a)
++    }
++    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
++    if !(out.status is std.sys.Exit.Code { code: 0 }) {
++        std.os.print("riscv32 llc ($triple $mattr) rejected $what:\n${out.stderr}\n")?
++        fail std.sys.Nonzero { output: out }
++    }
++}
++
++priv fn rv32_loop_wire(target: str) -> BirWire {
++    let m = empty_module()
++    m.refs = [tcallee(0x32C601)]
++    m.types = [ty_scalar(BirScalar.U32), BirTypeNode.Bool]
++    let no_rc = RcFlags { borrowed: false, needs_zero: false }
++    let eo = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
++    let b0 = quiet_block(0, [
++        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
++        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0 }),
++        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 1 }),
++    ], BirTerminator.Jump { target: 1 })
++    let b1 = quiet_block(1, [
++        ir_probe_copy_load(2, BirPlace { root: 0, projections: [] }),
++        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0 }),
++        ir_probe_inst(BirOp.Binary { dst: 4, operand_ty: 0, op: BirBinOp.Gt, lhs: 2, rhs: 3 }),
++    ], BirTerminator.Branch { cond: 4, then_bb: 2, else_bb: 3, weights: Option.None })
++    let b2 = quiet_block(2, [
++        ir_probe_copy_load(5, BirPlace { root: 1, projections: [] }),
++        ir_probe_copy_load(6, BirPlace { root: 0, projections: [] }),
++        ir_probe_inst(BirOp.Binary { dst: 7, operand_ty: 0, op: BirBinOp.IntAddChecked, lhs: 5, rhs: 6 }),
++        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 7 }),
++        ir_probe_const(8, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 1 }),
++        ir_probe_inst(BirOp.Binary { dst: 9, operand_ty: 0, op: BirBinOp.IntSubWrap, lhs: 6, rhs: 8 }),
++        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 9 }),
++    ], BirTerminator.Jump { target: 1 })
++    let b3 = quiet_block(3, [
++        ir_probe_copy_load(10, BirPlace { root: 1, projections: [] }),
++    ], BirTerminator.Return { value: 10, origin: Option.None })
++    let f = BirFunction {
++        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
++        params: [BirParam { name: "n", slot: 0, ty: 0, convention: ParamConvention.Read }],
++        return_type: 0,
++        slots: [
++            BirSlot { id: 0, name: "n", ty: 0, kind: BirSlotKind.ParamValue },
++            BirSlot { id: 1, name: "acc", ty: 0, kind: BirSlotKind.Local },
++        ],
++        reg_types: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
++        blocks: [b0, b1, b2, b3],
++        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
++        counted: Option.Some { value: FnOwnership {
++            regs: Vec.filled(11, no_rc),
++            slots: [no_rc, no_rc],
++            blocks: [
++                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Uninit], insts: Vec.filled(3, eo.clone()) },
++                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: Vec.filled(3, eo.clone()) },
++                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: Vec.filled(7, eo.clone()) },
++                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: [eo] },
++            ],
++        } },
++    }
++    f.export_name = Option<str>.Some("esp_sum_to")
++    m.functions.push(BirFunctionEntry { def: 0, function: f })
++    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
++}
++
++test "RISC-V32 bare-metal targets parse triples and aliases with exact datalayout, ABI, and runtime contract" {
++    let rows: Vec<(str, str, LlvmTarget, TargetId)> = [
++        ("esp32c3", "riscv32imc-unknown-none-elf", LlvmTarget.RiscV32Imc, TargetId.RiscV32Imc),
++        ("esp32c6", "riscv32imac-unknown-none-elf", LlvmTarget.RiscV32Imac, TargetId.RiscV32Imac),
++        ("esp32p4", "riscv32imafc-unknown-none-elf", LlvmTarget.RiscV32Imafc, TargetId.RiscV32Imafc),
++    ]
++    for row in rows {
++        let (alias, triple, lt, tid) = row
++        let p = target_profile(lt)
++        assert p.arch == TargetArch.RiscV32 && p.arch.llvm_name() == "riscv32"
++        assert p.os == TargetOsKind.BareMetal && p.ptr_width == PtrWidth.B32
++        assert p.c_abi == CAbi.RiscVIlp32 && c_abi_ptr(p.c_abi) == PtrWidth.B32
++        assert p.obj_format == ObjFormat.Elf && p.uses_comdat()
++        assert p.blame_section == BlameSection.Omitted && p.blame_section_name() == ""
++        assert p.is_freestanding() && p.is_embedded_freestanding()
++        assert !p.is_wasm() && !p.is_darwin() && !p.is_windows()
++        assert p.spelling() == alias && p.triple() == triple
++        assert target_from_name_or_triple(alias) == Option.Some(ParsedTarget { target: lt, env: ParsedEnv.Elf })
++        assert target_from_triple(triple) == Option.Some(lt)
++        assert shard_layout(lt) == "e-m:e-p:32:32-i64:64-n32-S128"
++        let spec = target_spec(tid)
++        assert spec.runtime == TargetRuntime.EmbeddedFreestanding
++        assert spec.fp16 == Fp16Mode.FreestandingI32
++        assert stderr_sink(spec.runtime) == StderrSink.Noop
++        assert errno_provider(spec.runtime) == ErrnoProvider.FreestandingStub
++    }
++    assert target_from_triple("riscv32-unknown-none-elf") == Option.Some(LlvmTarget.RiscV32Imac)
++    assert target_from_triple("riscv32imc-none-elf") == Option.Some(LlvmTarget.RiscV32Imc)
++    assert target_from_triple("riscv32imafc-none-elf") == Option.Some(LlvmTarget.RiscV32Imafc)
++    assert target_from_triple("riscv32-unknown-linux-gnu") is Option.None
++    assert target_from_triple("riscv32-apple-darwin") is Option.None
++}
++
++test "CAbi.RiscVIlp32 classifies aggregates by XLEN=32 register rules" {
++    let m = empty_module()
++    m.refs = [tlayout(0x501), tlayout(0x502), tlayout(0x503), tlayout(0x504), tlayout(0x505)]
++    m.types = [
++        ty_scalar(BirScalar.U8),
++        ty_scalar(BirScalar.U32),
++        ty_scalar(BirScalar.U64),
++        BirTypeNode.Struct { def: 0 }, // 0 B
++        BirTypeNode.Struct { def: 1 }, // 4 B
++        BirTypeNode.Struct { def: 2 }, // 8 B align 4 -> [2 x i32]
++        BirTypeNode.Struct { def: 3 }, // 8 B align 8 -> i64
++        BirTypeNode.Struct { def: 4 }, // 12 B -> Memory (sret)
++    ]
++    m.structs = [
++        BirStructDef { def: 0, fields: [], field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 1, fields: fields([("a", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 2, fields: fields([("a", 1u32), ("b", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 3, fields: fields([("a", 2u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 4, fields: fields([("a", 1u32), ("b", 1u32), ("c", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++    ]
++    m.struct_order = [0, 1, 2, 3, 4]
++    let memo = emit_memo_for(m, LlvmTarget.RiscV32Imac)
++    let a0 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 0)?
++    let a4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 1)?
++    let a8_4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 2)?
++    let a8_8 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 3)?
++    let a12 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 4)?
++    assert a0.pass is CPass.ZeroSized && a0.ty == "void"
++    assert a4.pass is CPass.Scalar && a4.ty == "i32" && a4.regs == 4
++    assert a8_4.pass is CPass.Scalar && a8_4.ty == "[2 x i32]" && a8_4.regs == 8
++    assert a8_8.pass is CPass.Scalar && a8_8.ty == "i64" && a8_8.regs == 8
++    assert a12.pass is CPass.Memory && a12.ty == "ptr" && a12.regs == 0
++}
++
++test "RISC-V32 IR emission uses align 2 for loops, omits align 64 bloat, compacts traps, and preserves x86-64 align 64" {
++    assert loop_align_for(LlvmTarget.RiscV32Imac, true) == "align 2 "
++    assert loop_align_for(LlvmTarget.RiscV32Imac, false) == ""
++    assert loop_align_for(LlvmTarget.X86_64Linux, true) == "align 64 "
++    assert loop_align_for(LlvmTarget.Wasm32Unknown, true) == "align 64 "
++
++    let wire = rv32_loop_wire("riscv32imac-unknown-none-elf")
++    let u_rv = fixture_unit_input(wire.clone(), 0, StepCount.Off, false)?
++    let ir_rv = emit_fn_shard([u_rv], ShardConfig { target: "riscv32imac-unknown-none-elf" })?
++    assert ir_rv.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
++    assert ir_rv.contains("target triple = \"riscv32imac-unknown-none-elf\"")
++    assert ir_rv.contains("align 2 #0")
++    assert !ir_rv.contains("align 64")
++    assert ir_rv.contains("@__blood_trap_integer_overflow_id(")
++    assert !ir_rv.contains("wasm-export-name")
++
++    let u_x64 = fixture_unit_input(rv32_loop_wire("x86_64-unknown-linux-gnu"), 0, StepCount.Off, false)?
++    let ir_x64 = emit_fn_shard([u_x64], ShardConfig { target: "x86_64-unknown-linux-gnu" })?
++    assert ir_x64.contains("align 64 #0")
++}
++
++test "embedded freestanding runtime omits 202 KiB slab cache and WASI/POSIX libc, routes traps to @__blood_embedded_trap, and compiles with llc" {
++    for triple in ["riscv32imc-unknown-none-elf", "riscv32imac-unknown-none-elf", "riscv32imafc-unknown-none-elf"] {
++        let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?
++        assert rt_ir.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
++        assert rt_ir.contains("target triple = \"$triple\"")
++        assert rt_ir.contains("declare void @__blood_embedded_trap(i32, i32, i32)")
++        assert rt_ir.contains("call void @__blood_embedded_trap(i32 %kind, i32 %fn_id, i32 %expr_id)")
++        assert rt_ir.contains("@__blood_trap_integer_overflow_id(")
++        assert rt_ir.contains("@__blood_buf_empty = hidden global [8 x i8] zeroinitializer, align 4")
++        assert !rt_ir.contains("align 64")
++        assert !rt_ir.contains("@__blood_buf_cache")
++        assert !rt_ir.contains("@__blood_wasm_bins")
++        assert !rt_ir.contains("wasi_snapshot_preview1")
++        assert !rt_ir.contains("wasm-export-name")
++        assert !rt_ir.contains("@llvm.wasm.")
++        assert !rt_ir.contains("@sigaction")
++        assert !rt_ir.contains("@dprintf")
++        assert !rt_ir.contains("@printf")
++        assert !rt_ir.contains("@fflush")
++        assert !rt_ir.contains("@pthread_")
++    }
++
++    provide { std.os.Libc } {
++        let llc = rv32_find_llc()
++        if llc != "" {
++            let wire = rv32_loop_wire("riscv32imac-unknown-none-elf")
++            let u_rv = fixture_unit_input(wire, 0, StepCount.Off, false)?
++            let shard_ir = emit_fn_shard([u_rv], ShardConfig { target: "riscv32imac-unknown-none-elf" })?
++            let rt_ir = unit_rt_ir(RtInput { target: "riscv32imac-unknown-none-elf", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?
++            rv32_judge_llc(llc.clone(), "riscv32-unknown-none-elf", "+m,+a,+c", "esp32c6_shard", shard_ir)?
++            rv32_judge_llc(llc, "riscv32-unknown-none-elf", "+m,+a,+c", "esp32c6_rt", rt_ir)?
++        }
++    }
++}
+diff --git a/compiler/llvm/llvm_unit_rt.blood b/compiler/llvm/llvm_unit_rt.blood
+index 2f1aae0..f673f93 100644
+--- a/compiler/llvm/llvm_unit_rt.blood
++++ b/compiler/llvm/llvm_unit_rt.blood
+@@ -360,6 +360,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
+     if target_is_freestanding(target) {
+         return match target {
+             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
++            LlvmTarget.RiscV32Imc | LlvmTarget.RiscV32Imac | LlvmTarget.RiscV32Imafc =>
++                rt.emit_embedded_rt_ir(target)?
+             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
+         }
+     }
+diff --git a/compiler/llvm/runtime/embedded.blood b/compiler/llvm/runtime/embedded.blood
+new file mode 100644
+index 0000000..dd724f0
+--- /dev/null
++++ b/compiler/llvm/runtime/embedded.blood
+@@ -0,0 +1,224 @@
++/// Minimal bare-metal embedded freestanding 32-bit LLVM IR runtime (`rt.ll`).
++///
++/// Designed for SRAM- and flash-constrained microcontrollers (ESP32-C3/C6/P4 on RV32):
++/// - Zero 202 KiB host buffer slab cache (`@__blood_buf_cache`), zero 1 MiB arena slabs,
++///   zero 512 KiB L2 bitmaps, zero WASI imports, zero POSIX libc assumptions (`sigaction`,
++///   `mmap`, `dprintf`, `printf`, `fflush`, `pthread_*`), and zero `align 64` padding bloat.
++/// - Total static runtime state fits well under 1 KiB of RAM (~144 bytes).
++/// - All traps route through compact `(kind: i32, fn_id: i32, expr_id: i32)` codes to an
++///   external board-supplied hook `declare void @__blood_embedded_trap(i32, i32, i32)`.
++/// - Heap allocation delegates directly to external board/BSP `malloc`/`free`/`calloc`/`realloc`.
++namespace compiler;
++
++/// Minimal bare-metal embedded runtime emission seam for `RtInput`.
++pub trait EmbeddedRtEmit {
++    /// Emit the minimal embedded freestanding runtime IR (`rt.ll`) for `target`.
++    fn emit_embedded_rt_ir(rt: Self, target: LlvmTarget) -> str fails { BodyGap }
++}
++
++impl EmbeddedRtEmit for RtInput {
++    fn emit_embedded_rt_ir(rt: RtInput, target: LlvmTarget) -> str fails { BodyGap } {
++        embedded_rt_ir(rt, target)?
++    }
++}
++
++priv fn embedded_rt_ir(rt: RtInput, target: LlvmTarget) -> str fails { BodyGap } {
++    if rt.mode is RtMode.Shared {
++        fail BodyGap { reason: "shared runtime is supplied by the host" }
++    }
++    if !target_is_embedded_freestanding(target) {
++        fail BodyGap { reason: "embedded freestanding runtime requires an embedded target, got ${rt.target}" }
++    }
++    if !(target_ptr_width(target) is PtrWidth.B32) {
++        fail BodyGap { reason: "embedded freestanding 32-bit runtime requires a 32-bit target, got ${rt.target}" }
++    }
++    let triple = target_profile(target).triple()
++    if !(target_from_name_or_triple(rt.target.trim()) is .Some(parsed) && parsed.target == target) {
++        fail BodyGap { reason: "embedded runtime target ${triple} does not match RtInput target ${rt.target}" }
++    }
++    let layout = shard_layout(target)
++    let link = rt_visibility(rt.mode)
++    let out = str_cap_seed(16384u64, "source_filename = \"blood\"\n; Minimal embedded freestanding ${triple} runtime\n")
++    out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
++    push_embedded_decls(mut out)
++    push_embedded_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes)
++    push_embedded_state_and_io(mut out, target, link)
++    push_embedded_traps(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
++    push_embedded_alloc_and_arena(mut out, link)
++    push_freestanding_f16_libcalls(mut out, link)
++    let suffix = target_cpu_attr_suffix(rt.target_attrs)
++    out.push("\nattributes #0 = { nounwind \"no-builtins\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
++    out
++}
++
++priv fn push_embedded_decls(mut out: str) {
++    out.push("declare void @__blood_embedded_trap(i32, i32, i32) cold noreturn noinline nounwind\n")
++    out.push("declare noalias ptr @malloc(i32) nounwind\n")
++    out.push("declare void @free(ptr) nounwind\n")
++    out.push("declare noalias ptr @calloc(i32, i32) nounwind\n")
++    out.push("declare ptr @realloc(ptr, i32) nounwind\n")
++    out.push("${DECL_ASSUME}\n${DECL_TLS_ADDR}\n${DECL_TRAP}\n")
++    out.push("${DECL_MEMCPY}\n${DECL_MEMMOVE}\n${DECL_MEMSET}\n\n")
++}
++
++/// Compact static runtime globals (~144 B total, no `align 64`, no 202 KiB slab cache).
++priv fn push_embedded_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64) {
++    let tls = rt_tls_model(mode, target)
++    out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
++    out.push("@__blood_buf_empty = ${link}global [8 x i8] zeroinitializer, align 4\n")
++    out.push("@__blood_embedded_errno = private ${tls} global i32 0, align 4\n")
++    out.push("%ArenaDropNode = type { ptr, i64, ptr, i64, ptr }\n")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_heap_allocs", "0")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_heap_bytes", "0")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_heap_deadline", "-1")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_arena_base", "null")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_arena_wm", "0")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_arena_cap", "${arena_capacity_bytes}")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_arena_drops", "null")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_argc", "0")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_argv", "null")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_buffer_copies", "0")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_copy_deadline", "-1")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_environ", "null")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_active_scope", "null")
++    push_rt_global_def(mut out, mode, target, link, TEST_SKIP_HOOK_SYM, "null")
++    push_rt_global_def(mut out, mode, target, link, "@__blood_trap_code", "0")
++    push_rt_global_def(mut out, mode, target, link, "@${STEPS_LEFT_GLOBAL}", "-1")
++    out.push("\n")
++}
++
++priv fn push_embedded_state_and_io(mut out: str, target: LlvmTarget, link: str) {
++    out.push("define ${link}ptr @__errno_location() #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_embedded_errno)\n  ret ptr %p\n}\n")
++    out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
++    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
++    out.push("\n")
++}
++
++/// Compact embedded trap handlers forwarding `(kind, fn_id, expr_id)` to `@__blood_embedded_trap`.
++priv fn push_embedded_traps(mut out: str, link: str, trap_opts: RtTrapOptions) {
++    push_ir_fn(mut out, "define private void @__blood_embedded_record_trap_id(i32 %kind, i32 %fn_id, i32 %expr_id) #1", [
++        ("entry", [
++            "store volatile i32 %kind, ptr @__blood_last_trap, align 4",
++            "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1",
++            "store volatile i32 %expr_id, ptr %p1, align 4",
++            "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2",
++            "store volatile i32 %fn_id, ptr %p2, align 4",
++            "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3",
++            "store volatile i32 0, ptr %p3, align 4",
++            "call void @__blood_embedded_trap(i32 %kind, i32 %fn_id, i32 %expr_id) #1",
++            "unreachable",
++        ]),
++    ])
++    push_ir_fn(mut out, "define private void @__blood_embedded_record_trap(i32 %kind, ptr %site) #1", [
++        ("entry", [
++            "%si = ptrtoint ptr %site to i32",
++            "%odd = and i32 %si, 1",
++            "%is_tag = icmp ne i32 %odd, 0",
++            "br i1 %is_tag, label %compact_tag, label %full_ptr",
++        ]),
++        ("compact_tag", [
++            "%tag_fn = lshr i32 %si, 1",
++            "call void @__blood_embedded_record_trap_id(i32 %kind, i32 %tag_fn, i32 -1) #1",
++            "unreachable",
++        ]),
++        ("full_ptr", [
++            "%is_z = icmp eq ptr %site, null",
++            "br i1 %is_z, label %unknown, label %read_site",
++        ]),
++        ("read_site", [
++            "%fn_off = load volatile i32, ptr %site, align 4",
++            "%fn_name = getelementptr i8, ptr %site, i32 %fn_off",
++            "%exp = getelementptr inbounds { i32, i32 }, ptr %site, i64 0, i32 1",
++            "%expr_id = load volatile i32, ptr %exp, align 4",
++            "%mg = load i32, ptr %fn_name, align 1",
++            "%ok_mg = icmp eq i32 %mg, ${WASM_COMPACT_BLAME_MAGIC}",
++            "br i1 %ok_mg, label %compact_rec, label %plain_rec",
++        ]),
++        ("compact_rec", [
++            "%fip = getelementptr inbounds i8, ptr %fn_name, i32 4",
++            "%rec_fn = load i32, ptr %fip, align 1",
++            "call void @__blood_embedded_record_trap_id(i32 %kind, i32 %rec_fn, i32 %expr_id) #1",
++            "unreachable",
++        ]),
++        ("plain_rec", [
++            "call void @__blood_embedded_record_trap_id(i32 %kind, i32 0, i32 %expr_id) #1",
++            "unreachable",
++        ]),
++        ("unknown", [
++            "call void @__blood_embedded_record_trap_id(i32 %kind, i32 0, i32 0) #1",
++            "unreachable",
++        ]),
++    ])
++    out.push("define ${link}void @_exit(i32 %code) cold noreturn noinline #1 {\nentry:\n  call void @__blood_embedded_record_trap_id(i32 255, i32 0, i32 %code) #1\n  unreachable\n}\n")
++    push_rt_trap(mut out, link, trap_opts)
++    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #1 {\nentry:\n  call void @__blood_embedded_record_trap_id(i32 255, i32 0, i32 0) #1\n  unreachable\n}\n\n")
++    let names = trap_names()
++    let ovf_d: u64 = for i in 0..names.len() { if names[i] == "integer_overflow" { break i + 1 } } else { 1 }
++    for i in 0..names.len() {
++        let code = i + 1
++        out.push("define ${link}void @__blood_trap_${names[i]}(ptr %site) cold noreturn noinline #1 {\nentry:\n  call void @__blood_embedded_record_trap(i32 ${code}, ptr %site) #1\n  unreachable\n}\n")
++        out.push("define ${link}void @__blood_trap_${names[i]}_id(i32 %fn_id, i32 %expr_id) cold noreturn noinline #1 {\nentry:\n  call void @__blood_embedded_record_trap_id(i32 ${code}, i32 %fn_id, i32 %expr_id) #1\n  unreachable\n}\n")
++    }
++    push_ir_fn(mut out, "define ${link}void @__blood_trap_overflow_among(ptr %sites, i32 %n) cold noreturn noinline #1", [
++        ("entry", ["%has = icmp ne ptr %sites, null", "%pos = icmp sgt i32 %n, 0", "%ok = and i1 %has, %pos", "br i1 %ok, label %from_s0, label %fallback"]),
++        ("from_s0", ["%s0 = load ptr, ptr %sites, align 4", "call void @__blood_embedded_record_trap(i32 ${ovf_d}, ptr %s0) #1", "unreachable"]),
++        ("fallback", ["call void @__blood_embedded_record_trap_id(i32 ${ovf_d}, i32 0, i32 0) #1", "unreachable"]),
++    ])
++    let bnd_d: u64 = for i in 0..names.len() { if names[i] == "bounds_check" { break i + 1 } } else { 4 }
++    out.push("define ${link}void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #1 {\nentry:\n  call void @__blood_embedded_record_trap(i32 ${bnd_d}, ptr %site) #1\n  unreachable\n}\n\n")
++}
++
++priv fn push_embedded_alloc_and_arena(mut out: str, link: str) {
++    push_ir_fn(mut out, "define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0", [
++        ("entry", [
++            "%tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)",
++            "%tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
++            "%count = load i64, ptr %tls_allocs, align 8",
++            "%limit = load i64, ptr %tls_deadline, align 8",
++            "%over = icmp uge i64 %count, %limit",
++            "br i1 %over, label %budget, label %alloc",
++        ]),
++        ("budget", ["call void @__blood_trap_heap_budget_exceeded(ptr %site) #1", "unreachable"]),
++        ("alloc", [
++            "%sz_z = icmp eq i64 %size, 0",
++            "%sz = select i1 %sz_z, i64 1, i64 %size",
++            "%s_hi = icmp ugt i64 %sz, 2147483647",
++            "%s32 = trunc i64 %sz to i32",
++            "%s_arg = select i1 %s_hi, i32 -1, i32 %s32",
++            "%p = call ptr @malloc(i32 %s_arg)",
++            "%null = icmp eq ptr %p, null",
++            "br i1 %null, label %fail, label %ok",
++        ]),
++        ("fail", ["call void @__blood_trap_arena_out_of_memory(ptr %site) #1", "unreachable"]),
++        ("ok", cell_alloc_ok_insts()),
++    ])
++    out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @free(ptr %p)\n  ret void\n}\n")
++    push_ir_fn(mut out, "define ${link}void @__blood_arena_link_drop(ptr %node, i64 %wm, ptr %data, i64 %len, ptr %drop_fn) #0", [
++        ("entry", ["%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%head = load ptr, ptr %tls_drops, align 4", "store ptr %head, ptr %node, align 4", "%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1", "store i64 %wm, ptr %f1, align 8", "%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2", "store ptr %data, ptr %f2, align 4", "%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3", "store i64 %len, ptr %f3, align 8", "%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4", "store ptr %drop_fn, ptr %f4, align 4", "store ptr %node, ptr %tls_drops, align 4", "ret void"]),
++    ])
++    push_ir_fn(mut out, "define ${link}void @__blood_arena_restore(i64 %wm) noinline #0", [
++        ("entry", ["%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "br label %loop"]),
++        ("loop", ["%cur = load ptr, ptr %tls_drops, align 4", "%empty = icmp eq ptr %cur, null", "br i1 %empty, label %done, label %chk"]),
++        ("chk", ["%wmp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 1", "%nwm = load i64, ptr %wmp, align 8", "%pop = icmp uge i64 %nwm, %wm", "br i1 %pop, label %run, label %done"]),
++        ("run", ["%prev = load ptr, ptr %cur, align 4", "store ptr %prev, ptr %tls_drops, align 4", "%dp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 2", "%data = load ptr, ptr %dp, align 4", "%lp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 3", "%len = load i64, ptr %lp, align 8", "%fp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 4", "%fn = load ptr, ptr %fp, align 4", "call void %fn(ptr %data, i64 %len)", "br label %loop"]),
++        ("done", ["store i64 %wm, ptr %tls_wm, align 8", "ret void"]),
++    ])
++    push_ir_fn(mut out, "define ${link}void @__blood_arena_foreign_exit() noinline #0", [
++        ("entry", ["%base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "%wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%base = load ptr, ptr %base_p, align 4", "%none = icmp eq ptr %base, null", "br i1 %none, label %done, label %free_block"]),
++        ("free_block", ["store ptr null, ptr %base_p, align 4", "store i64 0, ptr %wm_p, align 8", "call void @free(ptr %base)", "br label %done"]),
++        ("done", ["ret void"]),
++    ])
++    out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_scope_unwind(ptr %stop) cold noinline #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_unwind_write(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_crash_handler(i32 %signo, ptr %info, ptr %uc) cold noinline #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n  ret void\n}\n")
++    out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n  ret void\n}\n")
++    push_ir_fn(mut out, "define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0", [
++        ("entry", ["%c32 = trunc i64 %code to i32", "%e32 = trunc i64 %env to i32", "%fp = inttoptr i32 %c32 to ptr", "%ep = inttoptr i32 %e32 to ptr", "%wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%wm = load i64, ptr %wmp, align 8", "%r = call fastcc i8 %fp(ptr %ep)", "%dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%dh = load ptr, ptr %dp, align 4", "%has = icmp ne ptr %dh, null", "br i1 %has, label %restore, label %fast"]),
++        ("restore", ["call void @__blood_arena_restore(i64 %wm)", "ret void"]),
++        ("fast", ["store i64 %wm, ptr %wmp, align 8", "ret void"]),
++    ])
++}
+diff --git a/compiler/llvm/unit/export.blood b/compiler/llvm/unit/export.blood
+index 387e389..f93474e 100644
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -1254,7 +1254,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
+         ExportEh.MaskOnly => " personality ptr @__objc_personality_v0"
+         ExportEh.None => ""
+     }
+-    let header: str = "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}#0${pers_suffix}"
++    let header: str = "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align_for(target, t.looped)}${wasm_attr}#0${pers_suffix}"
+     // An embedded library refuses one call instead of killing its host: every entry the process can
+     // reach gets the trap firewall, and an arena the thread opened stays with the thread. Each
+     // guarded entry arms its own boundary even under an outer one, so a trap never `_longjmp`s
+-- 
+2.56.1
+

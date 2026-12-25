@@ -1,0 +1,29 @@
+[package]
+name = "esp32c6-rust-bench"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rust_bench"
+crate-type = ["staticlib"]
+
+[features]
+default = []
+opt-oz = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = false
+
+[profile.release-z]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = false

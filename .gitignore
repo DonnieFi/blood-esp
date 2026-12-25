@@ -1,0 +1,16 @@
+# Build artifacts & local caches
+build/
+target/
+.blood/
+.work/
+*.o
+*.ll
+*.bc
+*.elf
+*.bin
+*.map
+*.d
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

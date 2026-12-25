@@ -1,0 +1,96 @@
+namespace blinky
+
+extern service Esp {
+    fn mmio_read32(addr: u32) -> u32 = "esp_mmio_read32"
+    fn mmio_write32(addr: u32, val: u32) -> () = "esp_mmio_write32"
+    fn read_cycles() -> u32 = "esp_read_cycles"
+    fn cpu_freq_mhz() -> u32 = "esp_cpu_freq_mhz"
+    fn delay_us(us: u32) -> () = "esp_delay_us"
+    fn putc(ch: u8) -> () = "esp_uart_putc"
+    fn print_u32(val: u32) -> () = "esp_uart_print_u32"
+    fn print_hex32(val: u32) -> () = "esp_uart_print_hex32"
+    fn flush() -> () = "esp_uart_flush"
+}
+
+// Pure-Blood zero-allocation UART string output (automatically placed in Cold Flash!)
+priv fn write_str(s: str) needs { Esp } {
+    for i in 0..s.len() {
+        Esp.putc(s.byte(i))
+    }
+}
+
+// Prover-elided safe slice checksum: ZERO `unsafe`, ZERO bounds checks!
+// Automatically placed in zero-wait-state .iram1.text at -O3!
+@overflow(wrap)
+pub fn hot_fnv1a_32(buf: [u8]) -> u32 {
+    let acc: u32 = 0x811c9dc5
+    for i in 0..buf.len() {
+        acc = (acc ^ buf[i].to_u32()) * 0x01000193
+    }
+    acc
+}
+
+// Safe zero-cost GPIO W1TS/W1TC toggle burst via static effect service
+// Native 32-bit loop + LTO-inlined volatile MMIO -> single `sw` instructions in IRAM!
+@overflow(wrap)
+pub fn hot_gpio_pulse(count: u32) -> u32 needs { Esp } {
+    let gpio_w1ts: u32 = 0x6009_1008
+    let gpio_w1tc: u32 = 0x6009_100C
+    let mask: u32 = 4 // GPIO2 bit (unenabled output: exercises MMIO bus safely)
+    let c0 = Esp.read_cycles()
+    loop (i: u32 = 0) {
+        if i >= count { break }
+        Esp.mmio_write32(gpio_w1ts, mask)
+        Esp.mmio_write32(gpio_w1tc, mask)
+        continue(i + 1)
+    }
+    let c1 = Esp.read_cycles()
+    c1 - c0
+}
+
+@overflow(wrap)
+pub fn main() -> u8 {
+    provide { blinky.Esp } {
+        write_str("\n=== BLOOD-LANG RUNNING NATIVELY ON ESP32-C6 ===\n")
+        write_str("CPU_MHZ=")
+        Esp.print_u32(Esp.cpu_freq_mhz())
+        write_str("\n")
+
+        let msg: [u8; 16] = [
+            66, 108, 111, 111, 100, 45, 69, 83,
+            80, 51, 50, 45, 67, 54, 33, 10,
+        ]
+        let c0 = Esp.read_cycles()
+        let digest = hot_fnv1a_32(msg)
+        let c1 = Esp.read_cycles()
+        let hash_cycles = c1 - c0
+
+        write_str("FNV1A_DIGEST=")
+        Esp.print_hex32(digest)
+        write_str(" CYCLES=")
+        Esp.print_u32(hash_cycles)
+        write_str("\n")
+
+        let mmio_cycles = hot_gpio_pulse(1000)
+        write_str("MMIO_2000_WRITES_CYCLES=")
+        Esp.print_u32(mmio_cycles)
+        write_str("\n")
+
+        write_str("=== BLOOD_BLINKY_OK ===\n")
+        Esp.flush()
+        0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_heap_fnv1a() -> u32 {
+    let msg: [u8; 16] = [
+        66, 108, 111, 111, 100, 45, 69, 83,
+        80, 51, 50, 45, 67, 54, 33, 10,
+    ]
+    hot_fnv1a_32(msg)
+}
+
+test "fnv1a_32 zero-heap & matches reference digest on host" {
+    assert check_zero_heap_fnv1a() == 0x410b72d8
+}

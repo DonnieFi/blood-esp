@@ -1,0 +1,71 @@
+namespace iram_hot_cold
+
+extern service Esp {
+    fn read_cycles() -> u32 = "esp_read_cycles"
+    fn icache_invalidate() -> () = "esp_icache_invalidate"
+    fn putc(ch: u8) -> () = "esp_uart_putc"
+    fn print_u32(val: u32) -> () = "esp_uart_print_u32"
+    fn print_hex32(val: u32) -> () = "esp_uart_print_hex32"
+    fn flush() -> () = "esp_uart_flush"
+}
+
+priv fn write_str(s: str) needs { Esp } {
+    for i in 0..s.len() {
+        Esp.putc(s.byte(i))
+    }
+}
+
+// Hot compute kernel: Blood's auto-tiering places this in zero-wait-state .iram1.text (-O3)
+// while cold main/UART/reporting stays in .flash.text (-Oz)!
+@overflow(wrap)
+pub fn hot_mix_stream(seed: u32, iters: u32) -> u32 {
+    let x: u32 = seed ^ 0x9E3779B9
+    let y: u32 = seed * 0x85EBCA6B + 1
+    let z: u32 = 0xC2B2AE35
+    loop (i: u32 = 0) {
+        if i >= iters { break }
+        x = ((x << 7) ^ (x >> 9)) * 0x27D4EB2D + y
+        y = ((y << 13) ^ (y >> 17)) ^ (x + i)
+        z = (z ^ x) * 0x01000193 + (y >> 3)
+        x = x ^ (z >> 11)
+        y = y + ((x << 5) ^ z)
+        continue(i + 1)
+    }
+    x ^ y ^ z
+}
+
+@overflow(wrap)
+pub fn main() -> u8 {
+    provide { iram_hot_cold.Esp } {
+        write_str("\n=== BLOOD-ESP HOT-IRAM VS COLD-FLASH DEMO ===\n")
+
+        // Cold run: invalidate ESP32-C6 L1 Flash XIP cache right before entering kernel
+        Esp.icache_invalidate()
+        let c0 = Esp.read_cycles()
+        let d1 = hot_mix_stream(0x12345678, 256)
+        let c1 = Esp.read_cycles()
+
+        // Warm run: steady-state execution
+        let c2 = Esp.read_cycles()
+        let d2 = hot_mix_stream(d1, 256)
+        let c3 = Esp.read_cycles()
+
+        write_str("COLD_CYCLES=")
+        Esp.print_u32(c1 - c0)
+        write_str(" DIGEST=")
+        Esp.print_hex32(d1)
+        write_str("\nWARM_CYCLES=")
+        Esp.print_u32(c3 - c2)
+        write_str(" DIGEST=")
+        Esp.print_hex32(d2)
+        write_str("\n=== IRAM_DEMO_DONE ===\n")
+        Esp.flush()
+        0
+    }
+}
+
+test "hot_mix_stream deterministic on host" {
+    let d1 = hot_mix_stream(0x12345678, 256)
+    let d2 = hot_mix_stream(0x12345678, 256)
+    assert d1 == d2 && d1 != 0
+}

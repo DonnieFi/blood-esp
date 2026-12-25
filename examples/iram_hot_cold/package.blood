@@ -1,0 +1,6 @@
+Package {
+    name: "iram_hot_cold"
+    version: "0.1.0"
+    entry: "iram_hot_cold.main"
+    ffi: Ffi { symbols: ["esp_*"] }
+}

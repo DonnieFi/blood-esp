@@ -1,0 +1,4 @@
+Package {
+    name: "esp32c6"
+    caps: []
+}

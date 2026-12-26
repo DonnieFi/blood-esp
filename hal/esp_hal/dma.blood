@@ -124,15 +124,29 @@ pub fn start_spi_tx(
     start_mem_to_periph(channel, PERIPH_SPI2, desc_addr, len)
 }
 
-/// Non-blocking poll: returns `true` when the entire TX descriptor chain finishes (`OUT_TOTAL_EOF`).
+/// GDMA TX error interrupt mask (descriptor error, FIFO overflow, FIFO underflow).
+priv const OUT_ERR_MASK: u32 =
+    esp_hal.regs.gdma.OUT_DSCR_ERR_CH0_INT_RAW
+        | esp_hal.regs.gdma.OUTFIFO_OVF_CH0_INT_RAW
+        | esp_hal.regs.gdma.OUTFIFO_UDF_CH0_INT_RAW
+
+/// Non-blocking poll: returns `true` when the entire TX descriptor chain finishes cleanly
+/// (`OUT_TOTAL_EOF` set and no descriptor/FIFO error bits raised).
 pub fn is_done(tx: DmaTransfer) -> bool needs { esp_hal.EspBus } {
     let raw = esp_hal.EspBus.read32(out_int_raw_reg(tx.channel))
-    (raw & esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW) != 0
+    (raw & esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW) != 0 && (raw & OUT_ERR_MASK) == 0
+}
+
+/// Non-blocking poll: returns `true` if any GDMA TX descriptor or FIFO error flag is raised.
+pub fn has_error(tx: DmaTransfer) -> bool needs { esp_hal.EspBus } {
+    let raw = esp_hal.EspBus.read32(out_int_raw_reg(tx.channel))
+    (raw & OUT_ERR_MASK) != 0
 }
 
 /// Block (with a bounded spin limit) until the entire GDMA TX descriptor chain completes
-/// (`OUT_TOTAL_EOF`), clear interrupt flags, emit a fence, and consume `DmaTransfer`.
-/// Returns `completed: false` and stops the channel if the hardware times out.
+/// (`OUT_TOTAL_EOF`), aborting immediately on descriptor/FIFO error flags or timeout.
+/// Clears interrupt flags, emits a fence, and consumes `DmaTransfer`.
+/// Returns `completed: false` and stops/resets the channel on error or timeout.
 pub fn wait_complete(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus } {
     let ch = tx.channel
     let periph = tx.periph
@@ -140,10 +154,18 @@ pub fn wait_complete(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus 
     let bytes_requested = tx.bytes_requested
     let raw_reg = out_int_raw_reg(ch)
     let total_eof = esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
-    let clear_mask = esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | total_eof
+    let clear_mask =
+        esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW
+            | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW
+            | total_eof
+            | OUT_ERR_MASK
 
     let finished = loop (spins: u32 = 0) {
-        if (esp_hal.EspBus.read32(raw_reg) & total_eof) != 0 {
+        let raw = esp_hal.EspBus.read32(raw_reg)
+        if (raw & OUT_ERR_MASK) != 0 {
+            break false
+        }
+        if (raw & total_eof) != 0 {
             break true
         }
         if spins >= 1_000_000 {

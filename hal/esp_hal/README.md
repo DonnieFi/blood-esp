@@ -9,7 +9,7 @@ for the Espressif **ESP32-C6** (RISC-V RV32IMAC).
 |---|---|---|
 | **Static Effect Monomorphization** | `mmio.blood`, `sim.blood` | `needs { esp_hal.EspBus }` compiles to single-instruction LTO-inlined `lw`/`sw`/`csrr` under `provide { esp_hal.Hardware }`, and swaps to a deterministic in-memory simulator under `provide { esp_hal.SimBus }` for sub-second Linux host tests. |
 | **Refinement-Typed Pins & Channels** | `gpio.blood`, `dma.blood` | `pub type Pin = u8 where self <= 30` and `pub type Channel = u8 where self <= 2` reject invalid pins/channels at compile time with zero runtime branch overhead. |
-| **True Linear DMA Transfers** | `dma.blood`, `spi.blood` | `pub linear struct DmaTransfer` cannot be dropped, leaked, or forgotten (`mem::forget` is impossible in Blood) — every path MUST call `wait_complete(move tx)` or `cancel(move tx)`. |
+| **Linear DMA Handle Lifecycle** | `dma.blood`, `spi.blood` | `pub linear struct DmaTransfer` cannot be dropped or forgotten — every code path must consume the handle via `wait_complete(move tx)` or `cancel(move tx)` (it enforces transfer handle consumption rather than exclusive buffer/channel borrowing). |
 | **Compile-Checked Zero Heap** | `uart.blood`, `hal_tests.blood` | Hot-path GPIO, Timer, UART formatting, SPI, and DMA routines pass `@budget(max_heap_allocs: 0)`. |
 
 ## `RawEsp` Hardware Intrinsics (`compiler/rt/` ABI)

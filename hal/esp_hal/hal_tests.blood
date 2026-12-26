@@ -41,9 +41,9 @@ priv fn zero_alloc_dma_roundtrip() -> esp_hal.dma.DmaReceipt needs { esp_hal.Esp
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_spi_transfer() -> u8 needs { esp_hal.EspBus } {
-    esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
-    esp_hal.spi.transfer_byte(0x9F)
+priv fn zero_alloc_spi_transfer() -> u8 needs { esp_hal.EspBus } fails { esp_hal.spi.SpiError } {
+    esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })?
+    esp_hal.spi.transfer_byte(0x9F)?
 }
 
 @budget(max_heap_allocs: 0)
@@ -186,52 +186,116 @@ test "GPSPI2 master init, all 4 SPI modes, polled transfers, and DMA TX handoff"
     provide { esp_hal.SimBus } {
         // Verify all 4 SPI modes against Espressif ESP32-C6 spi_ll (CK_IDLE_EDGE, CK_OUT_EDGE):
         //   Mode 0 -> (0, 0), Mode 1 -> (0, 1), Mode 2 -> (1, 1), Mode 3 -> (1, 0)
-        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
+        try {
+            esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })?
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
 
-        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode1, clock_div_pre: 0, clock_cnt_n: 7 })
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+            esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode1, clock_div_pre: 0, clock_cnt_n: 7 })?
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
 
-        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 0, clock_cnt_n: 7 })
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+            esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 0, clock_cnt_n: 7 })?
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
 
-        esp_hal.spi.init_master(esp_hal.spi.Config {
-            mode: .Mode3,
-            clock_div_pre: 1,
-            clock_cnt_n: 9,
-        })
-        let clk_gate = esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.CLK_GATE_REG)
-        assert (clk_gate & esp_hal.regs.gpspi2.CLK_EN) != 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
+            esp_hal.spi.init_master(esp_hal.spi.Config {
+                mode: .Mode3,
+                clock_div_pre: 1,
+                clock_cnt_n: 9,
+            })?
+            let clk_gate = esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.CLK_GATE_REG)
+            assert (clk_gate & esp_hal.regs.gpspi2.CLK_EN) != 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
 
-        // Polled byte transfer with simulated slave response
-        esp_hal.SimControl.set_spi_loopback_rx(0x0000_00EF)
-        let rx = esp_hal.spi.transfer_byte(0x9F)
-        assert rx == 0xEF
-        assert esp_hal.SimControl.spi_transfers() == 1
+            // Polled byte transfer with simulated slave response
+            esp_hal.SimControl.set_spi_loopback_rx(0x0000_00EF)
+            let rx = esp_hal.spi.transfer_byte(0x9F)?
+            assert rx == 0xEF
+            assert esp_hal.SimControl.spi_transfers() == 1
 
-        // Multi-word FIFO burst write
-        let buf: [u32; 3] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC]
-        esp_hal.spi.write_words(buf)
-        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 95
-        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W1_REG) == 0x5566_7788
-        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W2_REG) == 0x99AA_BBCC
-        assert esp_hal.SimControl.spi_transfers() == 2
+            // Multi-word FIFO burst write
+            let buf: [u32; 3] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC]
+            esp_hal.spi.write_words(buf)?
+            assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 95
+            assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W1_REG) == 0x5566_7788
+            assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W2_REG) == 0x99AA_BBCC
+            assert esp_hal.SimControl.spi_transfers() == 2
 
-        // SPI2 + linear GDMA TX handoff (verify CK_OUT_EDGE from Mode2 is preserved!)
-        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 1, clock_cnt_n: 9 })
-        let dma_tx = esp_hal.spi.start_dma_tx(0, 0x4080_3000, 32)
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) != 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
-        assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 255
-        let done = esp_hal.dma.wait_complete(move dma_tx)
-        assert done.completed
-        assert done.periph == esp_hal.dma.PERIPH_SPI2
-        assert done.bytes_requested == 32
+            // SPI2 + linear GDMA TX handoff (verify CK_OUT_EDGE from Mode2 is preserved!)
+            esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 1, clock_cnt_n: 9 })?
+            let dma_tx = esp_hal.spi.start_dma_tx(0, 0x4080_3000, 32)?
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) != 0
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+            assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 255
+            let done = esp_hal.dma.wait_complete(move dma_tx)
+            assert done.completed
+            assert done.periph == esp_hal.dma.PERIPH_SPI2
+            assert done.bytes_requested == 32
+
+            // Polled transaction after DMA must restore DOUTDIN|USR_MISO, clear DMA_TX_ENA, and preserve CK_OUT_EDGE
+            let rx2 = esp_hal.spi.transfer_byte(0x55)?
+            assert rx2 == 0xEF
+            assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) == 0
+            let user_after = esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG)
+            assert (user_after & esp_hal.regs.gpspi2.DOUTDIN) != 0
+            assert (user_after & esp_hal.regs.gpspi2.USR_MISO) != 0
+            assert (user_after & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+        } catch {
+            esp_hal.spi.SpiError.SyncTimeout {} | esp_hal.spi.SpiError.TransferTimeout {} => assert false
+        }
+    }
+}
+
+test "SPI sync/USR timeouts and GDMA error/partial-EOF failure paths" {
+    provide { esp_hal.SimBus } {
+        // 1. SPI UPDATE stuck -> start_dma_tx fails SyncTimeout WITHOUT starting GDMA
+        esp_hal.SimControl.set_spi_stuck_update(true)
+        let sync_timed_out = try {
+            let tx = esp_hal.spi.start_dma_tx(0, 0x4080_3000, 32)?
+            let _ = esp_hal.dma.cancel(move tx)
+            false
+        } catch {
+            esp_hal.spi.SpiError.SyncTimeout {} => true
+            esp_hal.spi.SpiError.TransferTimeout {} => false
+        }
+        assert sync_timed_out
+        assert esp_hal.SimControl.gdma_starts() == 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) == 0
+        esp_hal.SimControl.set_spi_stuck_update(false)
+
+        // 2. SPI USR stuck -> transfer_byte fails TransferTimeout (bounded, never hangs)
+        esp_hal.SimControl.set_spi_stuck_usr(true)
+        let usr_timed_out = try {
+            let _ = esp_hal.spi.transfer_byte(0xAA)?
+            false
+        } catch {
+            esp_hal.spi.SpiError.TransferTimeout {} => true
+            esp_hal.spi.SpiError.SyncTimeout {} => false
+        }
+        assert usr_timed_out
+        esp_hal.SimControl.set_spi_stuck_usr(false)
+
+        // 3. GDMA descriptor error simultaneous with OUT_TOTAL_EOF must fail (completed == false)
+        esp_hal.SimControl.set_gdma_polls(0)
+        esp_hal.SimControl.set_gdma_completion_flags(
+            esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_DSCR_ERR_CH0_INT_RAW
+        )
+        let err_tx = esp_hal.dma.start_spi_tx(0, 0x4080_3000, 32)
+        assert esp_hal.dma.has_error(err_tx)
+        assert !esp_hal.dma.is_done(err_tx)
+        let err_rcpt = esp_hal.dma.wait_complete(move err_tx)
+        assert !err_rcpt.completed
+        assert esp_hal.SimControl.gdma_cancels() == 1
+
+        // 4. GDMA partial OUT_DONE without OUT_TOTAL_EOF must NOT report is_done and times out cleanly
+        esp_hal.SimControl.set_gdma_completion_flags(esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW)
+        let partial_tx = esp_hal.dma.start_spi_tx(1, 0x4080_3040, 32)
+        assert !esp_hal.dma.is_done(partial_tx)
+        let partial_rcpt = esp_hal.dma.wait_complete(move partial_tx)
+        assert !partial_rcpt.completed
+        assert esp_hal.SimControl.gdma_cancels() == 2
     }
 }
 
@@ -246,7 +310,10 @@ test "hot paths execute with strictly zero heap allocations (@budget(max_heap_al
         assert us == 100
         let r = zero_alloc_dma_roundtrip()
         assert r.completed
-        assert zero_alloc_spi_transfer() == 0x42
+        let spi_rx = try { zero_alloc_spi_transfer()? } catch {
+            esp_hal.spi.SpiError.SyncTimeout {} | esp_hal.spi.SpiError.TransferTimeout {} => 0u8
+        }
+        assert spi_rx == 0x42
         assert !zero_alloc_i2c_probe()
         // Verify open-drain I2C released both pins and kept output latch LOW
         assert (esp_hal.SimControl.gpio_enable() & ((1u32 << 6) | (1u32 << 7))) == 0

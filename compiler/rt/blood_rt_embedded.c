@@ -9,7 +9,20 @@
  * ============================================================================ */
 
 #include "esp_rt.h"
+#include <stdalign.h>
 
+#ifdef BLOOD_RT_HOST_TEST
+/* Host unit-test mode: override custom sections, ROM calls, and linker pools */
+#undef ESP_IRAM_FN
+#define ESP_IRAM_FN(name)
+#undef ESP_FLASH_FN
+#define ESP_FLASH_FN(name)
+#undef ESP_FLASH_ATTR
+#define ESP_FLASH_ATTR
+#define BLOOD_TRAP_ATTR __attribute__((cold, noinline))
+extern void blood_host_on_trap(uint32_t code, uint32_t fn_id, uint32_t expr_id);
+#else
+#define BLOOD_TRAP_ATTR __attribute__((cold, noreturn, noinline, section(".flash.text.blood_halt_trap")))
 extern int  ets_printf(const char *fmt, ...);
 extern void uart_tx_flush(uint8_t uart_no);
 extern uint8_t _blood_heap_start[];
@@ -51,29 +64,38 @@ const esp_app_desc_t blood_esp_app_desc = {
     .idf_ver        = "blood-esp-0.1",
     .mmu_page_size  = 16, /* 2^16 = 64 KB */
 };
+#endif
 
 /* ============================================================================
  * Minimal Blood Static Runtime Globals (DCE'd if unreferenced by Blood IR!)
+ * Pointer globals carry explicit align(8) to match Blood's wasm32 IR declarations.
  * ============================================================================ */
 
 __attribute__((aligned(64))) uint8_t __blood_buf_empty[8] = {0};
-void    *__blood_arena_base = (void *)_blood_arena_start;
-uint64_t __blood_arena_wm = 0;
-const uint64_t __blood_arena_cap = 8192;
-int64_t  __blood_heap_allocs = 0;
-int64_t  __blood_heap_bytes = 0;
-int64_t  __blood_heap_deadline = -1;
-int64_t  __blood_buffer_copies = 0;
-int64_t  __blood_copy_deadline = -1;
-int64_t  __blood_steps_left = -1;
+__attribute__((aligned(8))) void    *__blood_arena_base = (void *)_blood_arena_start;
+__attribute__((aligned(8))) void    *__blood_arena_drops = (void *)0;
+__attribute__((aligned(8))) uint64_t __blood_arena_wm = 0;
+__attribute__((aligned(8))) const uint64_t __blood_arena_cap = 8192;
+__attribute__((aligned(8))) int64_t  __blood_heap_allocs = 0;
+__attribute__((aligned(8))) int64_t  __blood_heap_bytes = 0;
+__attribute__((aligned(8))) int64_t  __blood_heap_deadline = -1;
+__attribute__((aligned(8))) int64_t  __blood_buffer_copies = 0;
+__attribute__((aligned(8))) int64_t  __blood_copy_deadline = -1;
+__attribute__((aligned(8))) int64_t  __blood_steps_left = -1;
 int32_t  __blood_trap_code = 0;
-void    *__blood_active_scope = (void *)0;
+__attribute__((aligned(8))) void    *__blood_active_scope = (void *)0;
 int32_t  __blood_argc = 0;
-void    *__blood_argv = (void *)0;
-void    *__blood_environ = (void *)0;
+__attribute__((aligned(8))) void    *__blood_argv = (void *)0;
+__attribute__((aligned(8))) void    *__blood_environ = (void *)0;
+__attribute__((aligned(8))) void    *__blood_test_skip_hook = (void *)0;
 
 /* Separate persistent heap cursor (never rewound by scoped arena restoration!) */
-static uint32_t g_heap_cursor = 0;
+static uintptr_t g_heap_cursor = 0;
+
+/* Minimum alignment for standard allocations: satisfies RV32 _Alignof(max_align_t) == 16
+ * and Blood's upstream 16-byte rt_alloc requirement. */
+#define BLOOD_MIN_ALIGN 16u
+_Static_assert(BLOOD_MIN_ALIGN >= _Alignof(max_align_t), "BLOOD_MIN_ALIGN must satisfy max_align_t");
 
 /* 8-byte header stored immediately before every returned heap pointer */
 #define BLOOD_ALLOC_MAGIC 0xB100D001u
@@ -84,58 +106,72 @@ typedef struct {
 
 _Static_assert(sizeof(blood_alloc_hdr_t) == 8, "blood_alloc_hdr_t must be 8 bytes");
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+BLOOD_TRAP_ATTR
 static void blood_halt_trap(uint32_t code, uint32_t fn_id, uint32_t expr_id);
 
-static inline int is_pow2_u32(uint32_t x) {
+static inline int is_pow2_size(size_t x) {
     return (x != 0u) && ((x & (x - 1u)) == 0u);
 }
 
+#ifdef BLOOD_RT_HOST_TEST
+void blood_rt_host_reset(void) {
+    g_heap_cursor = 0;
+    __blood_arena_base = (void *)_blood_arena_start;
+    __blood_arena_drops = (void *)0;
+    __blood_arena_wm = 0;
+    __blood_heap_allocs = 0;
+    __blood_heap_bytes = 0;
+    __blood_heap_deadline = -1;
+    __blood_trap_code = 0;
+}
+#endif
+
 ESP_IRAM_FN(blood_alloc) void *blood_alloc(uint32_t size, uint32_t align) {
-    uint32_t a = (align == 0u) ? 8u : align;
-    if (!is_pow2_u32(a) || a > 4096u) {
+    size_t a = (align == 0u) ? (size_t)BLOOD_MIN_ALIGN : (size_t)align;
+    if (!is_pow2_size(a)) {
         return (void *)0;
     }
-    if (a < 8u) {
-        a = 8u;
+    if (a < (size_t)BLOOD_MIN_ALIGN) {
+        a = (size_t)BLOOD_MIN_ALIGN;
     }
     /* Normalize zero-size allocations so distinct requests never alias */
-    uint32_t req = (size == 0u) ? 1u : size;
+    size_t req = (size == 0u) ? 1u : (size_t)size;
 
     if (__blood_heap_deadline >= 0 && __blood_heap_allocs >= __blood_heap_deadline) {
-        blood_halt_trap(11u, req, 0u);
+        blood_halt_trap(11u, (uint32_t)req, 0u);
+        return (void *)0;
     }
 
-    uint32_t base = (uint32_t)(uintptr_t)_blood_heap_start;
-    uint32_t limit = (uint32_t)(uintptr_t)_blood_heap_end;
-    uint32_t cap = (limit >= base) ? (limit - base) : 0u;
+    uintptr_t base = (uintptr_t)_blood_heap_start;
+    uintptr_t limit = (uintptr_t)_blood_heap_end;
+    uintptr_t cap = (limit >= base) ? (limit - base) : 0u;
     if (g_heap_cursor > cap) {
         return (void *)0;
     }
 
     /* Reserve room for 8-byte size header before aligned payload pointer */
-    uint32_t raw_start = base + g_heap_cursor;
-    if (raw_start < base || raw_start > limit - sizeof(blood_alloc_hdr_t)) {
+    uintptr_t raw_start = base + g_heap_cursor;
+    if (raw_start < base || (limit - raw_start) < sizeof(blood_alloc_hdr_t)) {
         return (void *)0;
     }
-    uint32_t min_payload = raw_start + (uint32_t)sizeof(blood_alloc_hdr_t);
-    uint32_t mask = a - 1u;
-    if (min_payload > UINT32_MAX - mask) {
+    uintptr_t min_payload = raw_start + sizeof(blood_alloc_hdr_t);
+    uintptr_t mask = (uintptr_t)(a - 1u);
+    if (min_payload > UINTPTR_MAX - mask) {
         return (void *)0;
     }
-    uint32_t payload = (min_payload + mask) & ~mask;
-    if (payload < min_payload || payload > limit || req > (limit - payload)) {
+    uintptr_t payload = (min_payload + mask) & ~mask;
+    if (payload < min_payload || payload > limit || req > (size_t)(limit - payload)) {
         return (void *)0;
     }
 
-    blood_alloc_hdr_t *hdr = (blood_alloc_hdr_t *)(uintptr_t)(payload - (uint32_t)sizeof(blood_alloc_hdr_t));
+    blood_alloc_hdr_t *hdr = (blood_alloc_hdr_t *)(payload - sizeof(blood_alloc_hdr_t));
     hdr->size = size;
     hdr->magic = BLOOD_ALLOC_MAGIC;
 
     g_heap_cursor = (payload + req) - base;
     __blood_heap_allocs += 1;
     __blood_heap_bytes += (int64_t)size;
-    return (void *)(uintptr_t)payload;
+    return (void *)payload;
 }
 
 ESP_IRAM_FN(blood_free) void blood_free(void *p, uint32_t size) {
@@ -147,7 +183,7 @@ ESP_IRAM_FN(malloc) void *malloc(size_t size) {
     if (size > (size_t)UINT32_MAX) {
         return (void *)0;
     }
-    return blood_alloc((uint32_t)size, 8u);
+    return blood_alloc((uint32_t)size, BLOOD_MIN_ALIGN);
 }
 
 ESP_IRAM_FN(free) void free(void *p) {
@@ -159,7 +195,7 @@ ESP_IRAM_FN(calloc) void *calloc(size_t count, size_t size) {
         return (void *)0;
     }
     uint32_t total = (uint32_t)(count * size);
-    void *p = blood_alloc(total, 8u);
+    void *p = blood_alloc(total, BLOOD_MIN_ALIGN);
     if (p) {
         uint8_t *b = (uint8_t *)p;
         for (uint32_t i = 0; i < total; ++i) b[i] = 0;
@@ -172,7 +208,7 @@ ESP_IRAM_FN(realloc) void *realloc(void *p, size_t size) {
         return (void *)0;
     }
     if (!p) {
-        return blood_alloc((uint32_t)size, 8u);
+        return blood_alloc((uint32_t)size, BLOOD_MIN_ALIGN);
     }
     if (size == 0u) {
         return (void *)0;
@@ -182,14 +218,16 @@ ESP_IRAM_FN(realloc) void *realloc(void *p, size_t size) {
     uintptr_t hlim = (uintptr_t)_blood_heap_end;
     if (paddr < hbase + sizeof(blood_alloc_hdr_t) || paddr > hlim) {
         blood_halt_trap(18u, (uint32_t)paddr, 0u);
+        return (void *)0;
     }
     const blood_alloc_hdr_t *old_hdr =
         (const blood_alloc_hdr_t *)(paddr - sizeof(blood_alloc_hdr_t));
     if (old_hdr->magic != BLOOD_ALLOC_MAGIC) {
         blood_halt_trap(18u, (uint32_t)paddr, 1u);
+        return (void *)0;
     }
     uint32_t new_size = (uint32_t)size;
-    void *np = blood_alloc(new_size, 8u);
+    void *np = blood_alloc(new_size, BLOOD_MIN_ALIGN);
     if (!np) {
         return (void *)0;
     }
@@ -201,10 +239,10 @@ ESP_IRAM_FN(realloc) void *realloc(void *p, size_t size) {
 }
 
 ESP_IRAM_FN(posix_memalign) int posix_memalign(void **out, size_t align, size_t size) {
-    if (!out || align < sizeof(void *) || align > 4096u || !is_pow2_u32((uint32_t)align)) {
+    if (!out || align < sizeof(void *) || !is_pow2_size(align)) {
         return 22; /* EINVAL */
     }
-    if (size > (size_t)UINT32_MAX) {
+    if (align > (size_t)UINT32_MAX || size > (size_t)UINT32_MAX) {
         return 12; /* ENOMEM */
     }
     void *p = blood_alloc((uint32_t)size, (uint32_t)align);
@@ -218,8 +256,13 @@ ESP_IRAM_FN(__blood_arena_restore) void __blood_arena_restore(uint64_t wm) {
     if (__blood_arena_base == (void *)0) {
         __blood_arena_base = (void *)_blood_arena_start;
     }
+    if (__blood_arena_drops != (void *)0) {
+        blood_halt_trap(98u, 9u, 0u);
+        return;
+    }
     if (wm > __blood_arena_wm || wm > __blood_arena_cap) {
         blood_halt_trap(7u, (uint32_t)wm, (uint32_t)__blood_arena_wm);
+        return;
     }
     __blood_arena_wm = wm;
 }
@@ -230,12 +273,14 @@ ESP_IRAM_FN(__blood_arena_foreign_exit) void __blood_arena_foreign_exit(void) {
 
 ESP_IRAM_FN(__blood_cell_alloc) void *__blood_cell_alloc(uint64_t size, uint64_t align, void *blame) {
     (void)blame;
-    if (size > (uint64_t)UINT32_MAX || align > 4096ull) {
+    if (size > (uint64_t)UINT32_MAX || align > (uint64_t)UINT32_MAX) {
         blood_halt_trap(7u, (uint32_t)size, (uint32_t)align);
+        return (void *)0;
     }
     void *p = blood_alloc((uint32_t)size, (uint32_t)align);
     if (!p) {
         blood_halt_trap(7u, (uint32_t)size, (uint32_t)align);
+        return (void *)0;
     }
     return p;
 }
@@ -243,61 +288,77 @@ ESP_IRAM_FN(__blood_cell_alloc) void *__blood_cell_alloc(uint64_t size, uint64_t
 ESP_IRAM_FN(__blood_cell_free) void __blood_cell_free(void *ptr) { (void)ptr; }
 
 /* Unsupported host runtime hooks fail loudly instead of silently dropping destructors/state.
- * Under Full-LTO + --gc-sections, unreferenced hooks add 0 bytes to zero-heap firmware. */
-ESP_FLASH_ATTR void __blood_cell_drop(void *ptr, void *dtor) {
+ * Per-function .flash.text.<fn> sections ensure --gc-sections drops unreferenced hooks. */
+ESP_FLASH_FN(__blood_cell_drop) void __blood_cell_drop(void *ptr, void *dtor) {
     (void)ptr; (void)dtor;
     blood_halt_trap(98u, 2u, 0u);
 }
-ESP_FLASH_ATTR void __blood_schedule_drop(void *ptr, void *dtor) {
+ESP_FLASH_FN(__blood_schedule_drop) void __blood_schedule_drop(void *ptr, void *dtor) {
     (void)ptr; (void)dtor;
     blood_halt_trap(98u, 3u, 0u);
 }
-ESP_FLASH_ATTR void __blood_schedule_clone(void *dst, void *src) {
+ESP_FLASH_FN(__blood_schedule_clone) void __blood_schedule_clone(void *dst, void *src) {
     (void)dst; (void)src;
     blood_halt_trap(98u, 4u, 0u);
 }
-ESP_FLASH_ATTR void __blood_arena_link_drop(void *a, uint64_t b, void *c, uint64_t d, void *e) {
+ESP_FLASH_FN(__blood_arena_link_drop) void __blood_arena_link_drop(void *a, uint64_t b, void *c, uint64_t d, void *e) {
     (void)a; (void)b; (void)c; (void)d; (void)e;
     blood_halt_trap(98u, 5u, 0u);
 }
 ESP_IRAM_FN(__blood_rt_init) void __blood_rt_init(void) {
     __blood_arena_base = (void *)_blood_arena_start;
+    __blood_arena_drops = (void *)0;
     __blood_arena_wm = 0;
 }
 ESP_IRAM_FN(__blood_rt_thread_init) void __blood_rt_thread_init(void) {}
-ESP_FLASH_ATTR void __blood_scope_unwind(void *stop) {
+ESP_FLASH_FN(__blood_scope_unwind) void __blood_scope_unwind(void *stop) {
     (void)stop;
     blood_halt_trap(98u, 6u, 0u);
 }
-ESP_FLASH_ATTR int64_t __blood_rt_state_get(uint8_t slot) {
+ESP_FLASH_FN(__blood_rt_state_get) int64_t __blood_rt_state_get(uint8_t slot) {
     blood_halt_trap(98u, 7u, (uint32_t)slot);
+    return 0;
 }
-ESP_FLASH_ATTR void __blood_rt_state_set(uint8_t slot, int64_t v) {
+ESP_FLASH_FN(__blood_rt_state_set) void __blood_rt_state_set(uint8_t slot, int64_t v) {
     (void)v;
     blood_halt_trap(98u, 8u, (uint32_t)slot);
 }
 
 /* ============================================================================
- * Compact Blood Trap Handlers (Cold Flash — zero bloat in IRAM)
+ * Compact Blood Trap Handlers (Cold Flash — per-function GC sections)
  * ============================================================================ */
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+BLOOD_TRAP_ATTR
 static void blood_halt_trap(uint32_t code, uint32_t fn_id, uint32_t expr_id) {
     __blood_trap_code = (int32_t)code;
+#ifdef BLOOD_RT_HOST_TEST
+    blood_host_on_trap(code, fn_id, expr_id);
+#else
     ets_printf("\n[BLOOD TRAP] kind=%u fn=0x%08x site=%u\n", code, fn_id, expr_id);
     uart_tx_flush(0);
     for (;;) esp_wfi();
+#endif
 }
 
+#ifdef BLOOD_RT_HOST_TEST
 #define DEFINE_TRAP_PAIR(base, id) \
-    __attribute__((cold, noreturn, noinline, section(".flash.text"))) \
     void base(void *site) { \
         blood_halt_trap((id), (uint32_t)(uintptr_t)site, 0u); \
     } \
-    __attribute__((cold, noreturn, noinline, section(".flash.text"))) \
     void base##_id(uint32_t fn_id, uint32_t expr_id) { \
         blood_halt_trap((id), fn_id, expr_id); \
     }
+#else
+#define DEFINE_TRAP_PAIR(base, id) \
+    __attribute__((cold, noreturn, noinline, section(".flash.text." #base))) \
+    void base(void *site) { \
+        blood_halt_trap((id), (uint32_t)(uintptr_t)site, 0u); \
+    } \
+    __attribute__((cold, noreturn, noinline, section(".flash.text." #base "_id"))) \
+    void base##_id(uint32_t fn_id, uint32_t expr_id) { \
+        blood_halt_trap((id), fn_id, expr_id); \
+    }
+#endif
 
 DEFINE_TRAP_PAIR(__blood_trap_integer_overflow, 1)
 DEFINE_TRAP_PAIR(__blood_trap_division_by_zero, 2)
@@ -321,43 +382,45 @@ DEFINE_TRAP_PAIR(__blood_trap_double_free, 19)
 DEFINE_TRAP_PAIR(__blood_trap_change_under_view, 20)
 DEFINE_TRAP_PAIR(__blood_trap_deadlock, 21)
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+#ifndef BLOOD_RT_HOST_TEST
+__attribute__((cold, noreturn, noinline, section(".flash.text.__blood_trap_bounds")))
 void __blood_trap_bounds(void *site, uint64_t idx, uint64_t len) {
     (void)site;
     blood_halt_trap(4u, (uint32_t)idx, (uint32_t)len);
 }
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+__attribute__((cold, noreturn, noinline, section(".flash.text.__blood_trap_overflow_among")))
 void __blood_trap_overflow_among(void *sites, uint32_t n) {
     blood_halt_trap(1u, (uint32_t)(uintptr_t)sites, n);
 }
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+__attribute__((cold, noreturn, noinline, section(".flash.text.__blood_rt_trap")))
 void __blood_rt_trap(uint8_t kind, uint64_t site) {
     blood_halt_trap((uint32_t)kind, (uint32_t)site, 0u);
 }
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+__attribute__((cold, noreturn, noinline, section(".flash.text.__blood_fail_report")))
 void __blood_fail_report(void) {
     blood_halt_trap(99u, 0u, 0u);
 }
 
-__attribute__((cold, noinline, section(".flash.text")))
+__attribute__((cold, noinline, section(".flash.text.__blood_rt_write_err")))
 void __blood_rt_write_err(const uint8_t *buf, uint64_t len) {
     esp_uart_write(buf, (uint32_t)len);
 }
 
-__attribute__((cold, noinline, section(".flash.text")))
+__attribute__((cold, noinline, section(".flash.text.__blood_blame")))
 void __blood_blame(void *party, void *fn_name, uint32_t expr_id) {
     (void)party; (void)fn_name; (void)expr_id;
 }
 
-__attribute__((cold, noreturn, noinline, section(".flash.text")))
+__attribute__((cold, noreturn, noinline, section(".flash.text._exit")))
 void _exit(int code) {
     ets_printf("[BLOOD EXIT] code=%d\n", code);
     uart_tx_flush(0);
     for (;;) esp_wfi();
 }
+#endif
 
 /* ============================================================================
  * Freestanding Memory & String Primitives (RV32 word-accelerated)
@@ -420,18 +483,19 @@ ESP_IRAM_FN(memcmp) int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
-ESP_FLASH_ATTR size_t strlen(const char *s) {
+#ifndef BLOOD_RT_HOST_TEST
+ESP_FLASH_FN(strlen) size_t strlen(const char *s) {
     const char *p = s;
     while (*p) ++p;
     return (size_t)(p - s);
 }
 
-ESP_FLASH_ATTR int strcmp(const char *a, const char *b) {
+ESP_FLASH_FN(strcmp) int strcmp(const char *a, const char *b) {
     while (*a && (*a == *b)) { ++a; ++b; }
     return (int)(uint8_t)*a - (int)(uint8_t)*b;
 }
 
-ESP_FLASH_ATTR void *memchr(const void *s, int c, size_t n) {
+ESP_FLASH_FN(memchr) void *memchr(const void *s, int c, size_t n) {
     const uint8_t *p = (const uint8_t *)s;
     uint8_t target = (uint8_t)c;
     while (n--) {
@@ -442,10 +506,10 @@ ESP_FLASH_ATTR void *memchr(const void *s, int c, size_t n) {
 }
 
 /* ============================================================================
- * Minimal RV32 64-bit Software Division Helpers (Cold Flash, DCE'd if unused)
+ * Minimal RV32 64-bit Software Division Helpers (Cold Flash, per-fn GC sections)
  * ============================================================================ */
 
-ESP_FLASH_ATTR static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_out) {
+ESP_FLASH_FN(udivmod64) static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_out) {
     if (d == 0u) {
         if (rem_out) *rem_out = 0u;
         return 0u;
@@ -465,17 +529,17 @@ ESP_FLASH_ATTR static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_o
     return q;
 }
 
-ESP_FLASH_ATTR uint64_t __udivdi3(uint64_t n, uint64_t d) {
+ESP_FLASH_FN(__udivdi3) uint64_t __udivdi3(uint64_t n, uint64_t d) {
     return udivmod64(n, d, (uint64_t *)0);
 }
 
-ESP_FLASH_ATTR uint64_t __umoddi3(uint64_t n, uint64_t d) {
+ESP_FLASH_FN(__umoddi3) uint64_t __umoddi3(uint64_t n, uint64_t d) {
     uint64_t r = 0u;
     (void)udivmod64(n, d, &r);
     return r;
 }
 
-ESP_FLASH_ATTR int64_t __divdi3(int64_t n, int64_t d) {
+ESP_FLASH_FN(__divdi3) int64_t __divdi3(int64_t n, int64_t d) {
     int neg = ((n < 0) ^ (d < 0));
     uint64_t un = (n < 0) ? (0ull - (uint64_t)n) : (uint64_t)n;
     uint64_t ud = (d < 0) ? (0ull - (uint64_t)d) : (uint64_t)d;
@@ -483,7 +547,7 @@ ESP_FLASH_ATTR int64_t __divdi3(int64_t n, int64_t d) {
     return neg ? (int64_t)(0ull - q) : (int64_t)q;
 }
 
-ESP_FLASH_ATTR int64_t __moddi3(int64_t n, int64_t d) {
+ESP_FLASH_FN(__moddi3) int64_t __moddi3(int64_t n, int64_t d) {
     int neg = (n < 0);
     uint64_t un = (n < 0) ? (0ull - (uint64_t)n) : (uint64_t)n;
     uint64_t ud = (d < 0) ? (0ull - (uint64_t)d) : (uint64_t)d;
@@ -491,3 +555,4 @@ ESP_FLASH_ATTR int64_t __moddi3(int64_t n, int64_t d) {
     (void)udivmod64(un, ud, &r);
     return neg ? (int64_t)(0ull - r) : (int64_t)r;
 }
+#endif

@@ -59,15 +59,21 @@ pub fn hardware_ir_smoke() -> u8 {
         esp_hal.timer.delay_us(10)
         esp_hal.uart.write_line("ESP32-C6 Blood HAL")
         esp_hal.uart.write_hex32(esp_hal.regs.gpio.OUT_W1TS_REG)
-        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
-        let rx = esp_hal.spi.transfer_byte(0x9F)
-        let tx = esp_hal.spi.start_dma_tx(0, 0x4080_1000, 64)
-        let receipt = esp_hal.dma.wait_complete(move tx)
+        let spi_sum: u32 = try {
+            esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })?
+            let rx = esp_hal.spi.transfer_byte(0x9F)?
+            let tx = esp_hal.spi.start_dma_tx(0, 0x4080_1000, 64)?
+            let receipt = esp_hal.dma.wait_complete(move tx)
+            let ok_bytes: u32 = if receipt.completed { receipt.bytes_requested } else { 0 }
+            rx.to_u32().wrapping_add(ok_bytes)
+        } catch {
+            esp_hal.spi.SpiError.SyncTimeout {} | esp_hal.spi.SpiError.TransferTimeout {} => 0u32
+        }
         let ticks = esp_hal.timer.systimer_ticks()
         let c1 = esp_hal.timer.cycles()
         let dt = esp_hal.timer.elapsed_cycles(c0, c1)
         esp_hal.gpio.set_low(8)
-        let sum = dt.wrapping_add(rx.to_u32()).wrapping_add(receipt.bytes_requested).wrapping_add(ticks.to_u32())
+        let sum = dt.wrapping_add(spi_sum).wrapping_add(ticks.to_u32())
         (sum & 0xFF).to_u8()
     }
 }

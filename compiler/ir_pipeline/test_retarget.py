@@ -97,14 +97,50 @@ def test_retarget_hot_cold_and_grammar() -> None:
 
 
 def test_retarget_rejects_incompatible_c_abi_and_live_wasm() -> None:
-    bad_abi = '''target triple = "wasm32-unknown-unknown"
-declare void @c_takes_struct(ptr byval({ i32, i32 }) align 4 %s)
+    bad_cases = [
+        (
+            "byval decl",
+            'target triple = "wasm32-unknown-unknown"\ndeclare void @c_takes_struct(ptr byval({ i32, i32 }) align 4 %s)\n',
+        ),
+        (
+            "named aggregate decl",
+            'target triple = "wasm32-unknown-unknown"\n%Pair = type { i32, i32 }\ndeclare %Pair @take(%Pair)\n',
+        ),
+        (
+            "vector decl",
+            'target triple = "wasm32-unknown-unknown"\ndeclare <4 x i32> @vec(<4 x i32>)\n',
+        ),
+        (
+            "exported C def byval",
+            'target triple = "wasm32-unknown-unknown"\n%Pair = type { i32, i32 }\ndefine ccc void @give(ptr byval(%Pair) %val) {\nentry:\n  ret void\n}\n',
+        ),
+        (
+            "exported C def returning named aggregate",
+            'target triple = "wasm32-unknown-unknown"\n%Pair = type { i32, i32 }\ndefine dso_local %Pair @make_pair() {\nentry:\n  ret %Pair zeroinitializer\n}\n',
+        ),
+    ]
+    for label, ir in bad_cases:
+        try:
+            r.retarget_blood_shard(ir, True, "auto", [], [], [], [], [])
+            raise AssertionError(f"Expected RuntimeError for C ABI case: {label}")
+        except RuntimeError as e:
+            assert "Unsupported C FFI" in str(e), f"Unexpected error for {label}: {e}"
+
+    # Scalar C FFI declaration and literal string containing "@llvm.wasm.test" MUST pass!
+    ok_ir = '''target triple = "wasm32-unknown-unknown"
+@.str.wasm = private unnamed_addr constant [17 x i8] c"@llvm.wasm.test\\0A\\00", align 1
+declare noundef i32 @c_scalar(ptr noundef %p, i32 noundef %n)
+define internal fastcc i32 @blood$demo_demo.print_literal$abc() #0 {
+entry:
+  ; comment mentioning @llvm.wasm.memory.size.i32
+  %rc = call i32 @c_scalar(ptr @.str.wasm, i32 16)
+  ret i32 %rc
+}
+attributes #0 = { nounwind }
 '''
-    try:
-        r.retarget_blood_shard(bad_abi, True, "auto", [], [], [], [], [])
-        raise AssertionError("Expected RuntimeError for byval C FFI declaration")
-    except RuntimeError as e:
-        assert "Unsupported C FFI aggregate ABI" in str(e)
+    out_ok, _, _ = r.retarget_blood_shard(ok_ir, True, "auto", [], [], [], [], [])
+    assert 'c"@llvm.wasm.test\\0A\\00"' in out_ok
+    assert not any(r.has_live_wasm_intrinsic_ref(l, skip_declare=False) for l in out_ok.splitlines())
 
     bad_wasm = '''target triple = "wasm32-unknown-unknown"
 declare i32 @llvm.wasm.memory.size.i32(i32)
@@ -121,51 +157,87 @@ entry:
         assert "Unsupported @llvm.wasm.*" in str(e)
 
 
-def test_hot_callee_propagation() -> None:
-    # A hot loop function calling a large non-loop helper should promote that helper to IRAM in auto mode.
-    helper_body = "\n".join(f"  %v{k} = add i32 %x, {k}" for k in range(65))
-    ir = f'''target triple = "wasm32-unknown-unknown"
-define internal fastcc i32 @blood$b_b.stage_helper$11(i32 %x) #0 {{
-entry:
-{helper_body}
-  ret i32 %v64
-}}
-define internal fastcc i32 @blood$b_b.run_pass$22(i32 %n) #0 {{
+def test_hot_callee_propagation_unbounded_and_cross_shard() -> None:
+    # A 6-deep hot chain spanning two separate user IR shards must promote ALL 6 helpers to IRAM.
+    def make_helper(idx: int, callee: str | None) -> str:
+        body = "\n".join(f"  %v{k} = add i32 %x, {k}" for k in range(65))
+        call = f"  %c = call fastcc i32 @{callee}(i32 %v64)\n  ret i32 %c" if callee else "  ret i32 %v64"
+        return f"define internal fastcc i32 @blood$b_b.h{idx}$1{idx}(i32 %x) #0 {{\nentry:\n{body}\n{call}\n}}\n"
+
+    shard1 = (
+        'target triple = "wasm32-unknown-unknown"\n'
+        + make_helper(1, "blood$b_b.h2$12")
+        + make_helper(2, "blood$b_b.h3$13")
+        + make_helper(3, "blood$b_b.h4$14")
+        + '''define internal fastcc i32 @blood$b_b.run_pass$22(i32 %n) #0 {
 entry:
   br label %loop
 loop:
   %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
-  %r = call fastcc i32 @blood$b_b.stage_helper$11(i32 %i)
+  %r = call fastcc i32 @blood$b_b.h1$11(i32 %i)
   %ni = add i32 %i, 1
   %c = icmp ult i32 %ni, %n
   br i1 %c, label %loop, label %exit
 exit:
   ret i32 %r
-}}
-attributes #0 = {{ nounwind }}
+}
+attributes #0 = { nounwind }
 '''
+    )
+    shard2 = (
+        'target triple = "wasm32-unknown-unknown"\n'
+        + make_helper(4, "blood$b_b.h5$15")
+        + make_helper(5, "blood$b_b.h6$16")
+        + make_helper(6, None)
+        + "attributes #0 = { nounwind }\n"
+    )
+    cross_hot = r.compute_cross_shard_hot_set([shard1, shard2], "auto", [], [], [])
+    for k in range(1, 7):
+        assert f"blood$b_b.h{k}$1{k}" in cross_hot, f"Expected cross-shard promotion of h{k}"
     hot: list[str] = []
     cold: list[str] = []
-    r.retarget_blood_shard(ir, True, "auto", [], [], [], hot, cold)
+    r.retarget_blood_shard(shard1, True, "auto", [], [], [], hot, cold, cross_shard_hot=cross_hot)
+    r.retarget_blood_shard(shard2, True, "auto", [], [], [], hot, cold, cross_shard_hot=cross_hot)
     assert "blood$b_b.run_pass$22" in hot
-    assert "blood$b_b.stage_helper$11" in hot
+    for k in range(1, 7):
+        assert f"blood$b_b.h{k}$1{k}" in hot
 
 
 def test_entry_extraction_matches_requested_entry() -> None:
     entry_ll = '''@.fn_1 = private constant { i32, i32 } { i32 1, i32 2 }, align 4
-declare hidden fastcc void @blood$init_init.setup$aaa()
-declare hidden fastcc noundef i8 @blood$app_app.main$bbb()
+@.str_ext = private unnamed_addr constant [10 x i8] c"external!\\00", align 1
+@ext_sym = external global i32, align 4
+declare hidden fastcc void @blood$other_other.my_app.main$abc()
+declare hidden fastcc noundef i8 @blood$app_app.main$def()
 define i32 @main() {
 entry:
-  call fastcc void @blood$init_init.setup$aaa()
-  %rc = call fastcc noundef i8 @blood$app_app.main$bbb()
+  call fastcc void @blood$other_other.my_app.main$abc()
+  %rc = call fastcc noundef i8 @blood$app_app.main$def()
   ret i32 0
 }
 '''
     sym, out = r.extract_entry_symbol_and_data(entry_ll, entry="app.main")
-    assert sym == "@blood$app_app.main$bbb"
-    assert "call fastcc noundef i8 @blood$app_app.main$bbb()" in out
+    assert sym == "@blood$app_app.main$def"
+    assert "call fastcc noundef i8 @blood$app_app.main$def()" in out
     assert "@.fn_1 = private constant" in out
+    assert 'c"external!\\00"' in out
+    assert "@ext_sym" not in out
+
+    # Ambiguity without exact match must fail cleanly
+    ambig_ll = '''declare hidden fastcc void @blood$p1_sub.main$aaa()
+declare hidden fastcc void @blood$p2_sub.main$bbb()
+define i32 @main() {
+entry:
+  call fastcc void @blood$p1_sub.main$aaa()
+  call fastcc void @blood$p2_sub.main$bbb()
+  ret i32 0
+}
+'''
+    try:
+        r.extract_entry_symbol_and_data(ambig_ll, entry="sub.main")
+        raise AssertionError("Expected RuntimeError for ambiguous entry")
+    except RuntimeError as e:
+        assert "Ambiguous entry" in str(e)
 
     try:
         r.extract_entry_symbol_and_data(entry_ll, entry="missing.main")
@@ -223,12 +295,83 @@ def test_retargeted_ir_passes_llvm_verify() -> None:
         p.unlink(missing_ok=True)
 
 
+def test_nested_scoped_arena_and_wasm_string_end_to_end() -> None:
+    """Compile a real Blood package using nested `provide { std.mem.Arena }` and `@llvm.wasm.test` string to ELF/BIN."""
+    repo_root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="blood_esp_arena_test_") as tmp:
+        pkg = Path(tmp) / "pkg"
+        out_dir = Path(tmp) / "out"
+        pkg.mkdir()
+        (pkg / "package.blood").write_text(
+            'Package {\n    name: "arena_smoke"\n    version: "0.1.0"\n    entry: "arena_smoke.main"\n    caps: []\n    ffi: Ffi { symbols: ["esp_*"] }\n}\n'
+        )
+        (pkg / "main.blood").write_text(
+            '''namespace arena_smoke
+
+extern service Esp {
+    fn putc(ch: u8) -> () = "esp_uart_putc"
+}
+
+priv fn write_s(s: str) needs { Esp } {
+    for i in 0..s.len() {
+        Esp.putc(s.byte(i))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { arena_smoke.Esp } {
+        write_s("@llvm.wasm.test\\n")
+        provide { std.mem.Arena } {
+            let xs = std.slice.new<u8>(32, 7)
+            let inner: u8 = provide { std.mem.Arena } {
+                let ys = std.slice.new<u8>(16, 3)
+                ys[0]
+            }
+            xs[0] + inner
+        }
+    }
+}
+'''
+        )
+        stats = r.build_blood_esp32c6(
+            pkg_dir=pkg,
+            entry="arena_smoke.main",
+            out_dir=out_dir,
+            name="arena_smoke",
+            tiering="auto",
+            opt_level="O3",
+        )
+        assert Path(stats.elf_path).exists() and Path(stats.bin_path).exists()
+        assert stats.sections.get(".dram0.arena", 0) == 8192
+        assert stats.sections.get(".dram0.heap", 0) == 8192
+        # Verify unused 64-bit division helpers were garbage-collected out of the ELF!
+        nm = subprocess.check_output(["llvm-objdump", "-t", stats.elf_path], text=True)
+        for div_sym in ("__udivdi3", "__umoddi3", "__divdi3", "__moddi3"):
+            assert div_sym not in nm, f"Unused {div_sym} should be GC'd from {stats.elf_path}"
+        # Verify esp_on_cpu_trap has zero Flash (.rodata / 0x4200xxxx) references!
+        trap_asm = subprocess.check_output(
+            ["llvm-objdump", "-d", "--disassemble-symbols=esp_on_cpu_trap", stats.elf_path],
+            text=True,
+        )
+        assert "4200" not in trap_asm and "4201" not in trap_asm, f"esp_on_cpu_trap referenced Flash:\n{trap_asm}"
+
+        # Also compile and execute host runtime unit tests
+        rt_test = repo_root / "compiler" / "rt" / "test_rt_host.c"
+        rt_bin = Path(tmp) / "test_rt_host"
+        subprocess.run(
+            ["clang", "-O2", "-Wall", "-Wextra", f"-I{repo_root / 'compiler' / 'rt'}", str(rt_test), "-o", str(rt_bin)],
+            check=True,
+        )
+        subprocess.run([str(rt_bin)], check=True)
+
+
 if __name__ == "__main__":
     test_retarget_hot_cold_and_grammar()
     test_retarget_rejects_incompatible_c_abi_and_live_wasm()
-    test_hot_callee_propagation()
+    test_hot_callee_propagation_unbounded_and_cross_shard()
     test_entry_extraction_matches_requested_entry()
     test_flash_only_tiering()
     test_lld_command_flavor_handling()
     test_retargeted_ir_passes_llvm_verify()
-    print("OK: all retarget_rv32 unit tests passed")
+    test_nested_scoped_arena_and_wasm_string_end_to_end()
+    print("OK: all retarget_rv32 + runtime integration tests passed")

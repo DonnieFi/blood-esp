@@ -30,9 +30,11 @@ pub fn hot_gpio_bench(pin: esp_hal.gpio.Pin, pulses: u32) -> u32 needs { esp_hal
     esp_hal.timer.elapsed_cycles(c0, esp_hal.timer.cycles())
 }
 
-/// Starts a real ESP32-C6 GDMA transfer and enforces linear completion or cancellation at compile time.
+/// Exercises the `linear DmaTransfer` handle lifecycle (start + wait or cancel).
 /// Dropping `tx` without calling `wait_complete(move tx)` or `cancel(move tx)` is a
-/// **compile-time error** (`linear_not_consumed`), closing Rust's `mem::forget` DMA soundness gap!
+/// compile-time error (`linear_not_consumed`). Note: `DmaTransfer` enforces handle
+/// consumption; callers remain responsible for keeping real SRAM descriptor/buffer
+/// storage valid while a hardware transfer is active.
 pub fn run_linear_dma_tx(ch: esp_hal.dma.Channel, desc_addr: u32, len: u32, wait: bool) -> esp_hal.dma.DmaReceipt needs { esp_hal.EspBus } {
     let tx = esp_hal.dma.start_spi_tx(ch, desc_addr, len)
     if wait {
@@ -72,13 +74,16 @@ pub fn main() -> u8 {
         esp_hal.uart.write_u32(esp_hal.timer.elapsed_cycles(c0, c1))
         esp_hal.uart.write_line("")
 
-        // Exercise linear GDMA lifecycle (start + clean cancel on unattached SPI2 channel)
+        // Verify descriptor packing and exercise linear handle start + explicit cancel
+        // (uses a scratch address with immediate cancel — no peripheral transfer is awaited)
         let desc = esp_hal.dma.Descriptor.tx_single(0x4080_2000, 64)
         let receipt = run_linear_dma_tx(0, 0x4080_2000, 64, false)
         esp_hal.uart.write_str("GDMA_DESC_DW0=")
         esp_hal.uart.write_hex32(desc.dw0)
         esp_hal.uart.write_str(" LINEAR_DMA_BYTES=")
         esp_hal.uart.write_u32(receipt.bytes_requested)
+        esp_hal.uart.write_str(" COMPLETED=")
+        esp_hal.uart.write_u32(if receipt.completed { 1 } else { 0 })
         esp_hal.uart.write_line("")
 
         esp_hal.uart.write_line("=== HAL_DEMO_OK ===")

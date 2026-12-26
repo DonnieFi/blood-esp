@@ -199,30 +199,30 @@ ESP_IRAM_FN(esp_early_hw_init) void esp_early_hw_init(void) {
 }
 
 /* ============================================================================
- * Zero-Heap Console & Telemetry Output (Cold Path in Flash)
+ * Zero-Heap Console & Telemetry Output (Cold Path in Flash, per-fn GC sections)
  * ============================================================================ */
 
-ESP_FLASH_ATTR void esp_uart_putc(uint8_t ch) {
+ESP_FLASH_FN(esp_uart_putc) void esp_uart_putc(uint8_t ch) {
     uart_tx_one_char(ch);
 }
 
-ESP_FLASH_ATTR void esp_uart_flush(void) {
+ESP_FLASH_FN(esp_uart_flush) void esp_uart_flush(void) {
     uart_tx_flush(0);
 }
 
-ESP_FLASH_ATTR void esp_uart_write(const uint8_t *ptr, uint32_t len) {
+ESP_FLASH_FN(esp_uart_write) void esp_uart_write(const uint8_t *ptr, uint32_t len) {
     for (uint32_t i = 0; i < len; ++i) {
         uart_tx_one_char(ptr[i]);
     }
 }
 
-ESP_FLASH_ATTR void esp_uart_puts(const char *s) {
+ESP_FLASH_FN(esp_uart_puts) void esp_uart_puts(const char *s) {
     while (*s) {
         uart_tx_one_char((uint8_t)*s++);
     }
 }
 
-ESP_FLASH_ATTR void esp_uart_print_u32(uint32_t val) {
+ESP_FLASH_FN(esp_uart_print_u32) void esp_uart_print_u32(uint32_t val) {
     char buf[12];
     int n = 0;
     if (val == 0u) {
@@ -238,7 +238,7 @@ ESP_FLASH_ATTR void esp_uart_print_u32(uint32_t val) {
     }
 }
 
-ESP_FLASH_ATTR void esp_uart_print_hex32(uint32_t val) {
+ESP_FLASH_FN(esp_uart_print_hex32) void esp_uart_print_hex32(uint32_t val) {
     static const char HEX[17] = "0123456789abcdef";
     uart_tx_one_char('0');
     uart_tx_one_char('x');
@@ -251,11 +251,11 @@ ESP_FLASH_ATTR void esp_uart_print_hex32(uint32_t val) {
 #define BENCH_OPT_LABEL "auto"
 #endif
 
-ESP_FLASH_ATTR void esp_bench_print_opt_label(void) {
+ESP_FLASH_FN(esp_bench_print_opt_label) void esp_bench_print_opt_label(void) {
     esp_uart_puts(BENCH_OPT_LABEL);
 }
 
-ESP_FLASH_ATTR void esp_bench_report(const char *name, uint32_t cycles, uint32_t checksum) {
+ESP_FLASH_FN(esp_bench_report) void esp_bench_report(const char *name, uint32_t cycles, uint32_t checksum) {
     esp_uart_puts("BENCH:");
     esp_uart_puts(name);
     esp_uart_putc(':');
@@ -266,8 +266,39 @@ ESP_FLASH_ATTR void esp_bench_report(const char *name, uint32_t cycles, uint32_t
     esp_uart_flush();
 }
 
+ESP_IRAM_FN(iram_trap_put_hex32) static void iram_trap_put_hex32(uint32_t val) {
+    uart_tx_one_char('0');
+    uart_tx_one_char('x');
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        uint32_t nib = (val >> shift) & 0xFu;
+        uint8_t ch = (uint8_t)(nib < 10u ? ('0' + nib) : ('a' + (nib - 10u)));
+        uart_tx_one_char(ch);
+    }
+}
+
+/* 100% IRAM + ROM CPU trap handler: zero Flash .rodata reads so faults during
+ * cache-disabled or flash-write windows never double-fault on format strings. */
 ESP_IRAM_FN(esp_on_cpu_trap) void esp_on_cpu_trap(uint32_t mcause, uint32_t mepc, uint32_t mtval) {
-    ets_printf("\n[ESP32-C6 CPU TRAP] mcause=0x%08x mepc=0x%08x mtval=0x%08x\n",
-               mcause, mepc, mtval);
+    uart_tx_one_char('\n');
+    uart_tx_one_char('[');
+    uart_tx_one_char('T');
+    uart_tx_one_char('R');
+    uart_tx_one_char('A');
+    uart_tx_one_char('P');
+    uart_tx_one_char(']');
+    uart_tx_one_char(' ');
+    uart_tx_one_char('c');
+    uart_tx_one_char('=');
+    iram_trap_put_hex32(mcause);
+    uart_tx_one_char(' ');
+    uart_tx_one_char('p');
+    uart_tx_one_char('c');
+    uart_tx_one_char('=');
+    iram_trap_put_hex32(mepc);
+    uart_tx_one_char(' ');
+    uart_tx_one_char('v');
+    uart_tx_one_char('=');
+    iram_trap_put_hex32(mtval);
+    uart_tx_one_char('\n');
     uart_tx_flush(0);
 }

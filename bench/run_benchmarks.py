@@ -189,6 +189,7 @@ def count_bounds_and_trap_calls(elf_path: Path) -> dict[str, int]:
     bounds_calls = 0
     kernel_bounds_calls = 0
     requires_calls = 0
+    kernel_requires_calls = 0
     panic_calls = 0
     in_kernel = False
     for line in out.splitlines():
@@ -203,12 +204,15 @@ def count_bounds_and_trap_calls(elf_path: Path) -> dict[str, int]:
                 kernel_bounds_calls += 1
         elif "__blood_trap_requires" in line:
             requires_calls += 1
+            if in_kernel:
+                kernel_requires_calls += 1
         elif "panicking" in line or "__blood_trap_" in line:
             panic_calls += 1
     return {
         "bounds_check_calls": bounds_calls,
         "kernel_bounds_check_calls": kernel_bounds_calls,
         "requires_trap_calls": requires_calls,
+        "kernel_requires_trap_calls": kernel_requires_calls,
         "other_panic_calls": panic_calls,
     }
 
@@ -341,16 +345,26 @@ def main() -> int:
     if not selected:
         raise ValueError(f"No variants matched --only={args.only}")
 
-    meta = {
+    run_provenance = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_head": cmd_version(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"]),
         "blood": cmd_version([os.environ.get("BLOOD_BIN", shutil.which("blood") or os.path.expanduser("~/.blood/bin/blood")), "--version"]),
         "rustc": cmd_version(["rustc", "--version"]),
         "clang": cmd_version(["clang++", "--version"]),
         "esptool": cmd_version([find_esptool(), "version"]),
-        "runs_per_variant": args.runs,
+        "runs": args.runs,
     }
-    results["_meta"] = meta
+    if not args.only:
+        results["_meta"] = {
+            **run_provenance,
+            "runs_per_variant": args.runs,
+            "partial_merge": False,
+        }
+    else:
+        existing_meta = dict(results.get("_meta", {}))
+        existing_meta["partial_merge"] = True
+        existing_meta["last_partial_update"] = run_provenance
+        results["_meta"] = existing_meta
 
     for v in selected:
         vid = v["id"]
@@ -391,6 +405,7 @@ def main() -> int:
             "cycles_median": medians,
             "cycles_all_runs": all_cycles,
             "checksums_verified": True,
+            "provenance": run_provenance,
         }
         print(
             f"      OK (7/7 checksums) | "

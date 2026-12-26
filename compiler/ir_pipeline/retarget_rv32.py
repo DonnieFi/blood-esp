@@ -105,42 +105,247 @@ def strip_global_thread_local(line: str) -> str:
     return f"{lhs}{prefix}{rest}"
 
 
-def validate_c_abi_decl(line: str) -> None:
+def strip_llvm_comments_and_strings(line: str) -> str:
     """
-    Reject external C FFI declarations whose wasm32 ABI lowering is incompatible
-    with RV32 ILP32 (e.g., aggregate byval/sret or struct/array values by value).
+    Strip LLVM comments (`;...`) and byte-array string constants (`c"..."`)
+    while preserving quoted identifiers (`@"..."`) so literal strings such as
+    `c"@llvm.wasm.test\\00"` or `c"external"` never trigger IR scanners.
     """
-    if not line.startswith("declare "):
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == ";":
+            break
+        if ch == "c" and i + 1 < n and line[i + 1] == '"':
+            i += 2
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append('c""')
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if line[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if line[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth_p = depth_b = depth_s = depth_a = 0
+    in_q = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_q:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                i += 1
+                cur.append(s[i])
+            elif ch == '"':
+                in_q = False
+            i += 1
+            continue
+        if ch == '"':
+            in_q = True
+            cur.append(ch)
+        elif ch == "(":
+            depth_p += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth_p -= 1
+            cur.append(ch)
+        elif ch == "{":
+            depth_b += 1
+            cur.append(ch)
+        elif ch == "}":
+            depth_b -= 1
+            cur.append(ch)
+        elif ch == "[":
+            depth_s += 1
+            cur.append(ch)
+        elif ch == "]":
+            depth_s -= 1
+            cur.append(ch)
+        elif ch == "<":
+            depth_a += 1
+            cur.append(ch)
+        elif ch == ">":
+            depth_a -= 1
+            cur.append(ch)
+        elif ch == "," and depth_p == 0 and depth_b == 0 and depth_s == 0 and depth_a == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+SAFE_C_ABI_TYPES = frozenset({"void", "ptr", "i1", "i8", "i16", "i32", "i64", "float", "double", "..."})
+
+_LLVM_PREFIX_AND_ATTR_WORDS = frozenset({
+    "declare", "define", "private", "internal", "available_externally", "linkonce",
+    "weak", "common", "appending", "extern_weak", "linkonce_odr", "weak_odr",
+    "external", "default", "hidden", "protected", "dllimport", "dllexport",
+    "dso_local", "dso_preemptable", "unnamed_addr", "local_unnamed_addr",
+    "ccc", "coldcc", "webkit_jscc", "anyregcc", "preserve_mostcc", "preserve_allcc",
+    "swiftcc", "tailcc", "noundef", "signext", "zeroext", "inreg", "noalias",
+    "nocapture", "nofree", "nest", "returned", "nonnull", "readonly", "writeonly",
+    "readnone", "immarg", "swiftself", "swifterror", "dead_on_unwind",
+    "dead_on_return", "writable", "nosync", "willreturn", "nofpclass",
+    "nneg", "disjoint",
+})
+
+
+def _extract_core_llvm_type(spec: str) -> str:
+    """Strip LLVM linkage/visibility/parameter attributes and trailing `%name` to isolate the type."""
+    s = spec.strip()
+    if not s or s == "...":
+        return s
+    s = re.sub(r"\s+%(?:\"[^\"]*\"|[A-Za-z0-9_$.-]+)\s*$", "", s).strip()
+    s = re.sub(
+        r"\b(?:align|dereferenceable|dereferenceable_or_null|range|captures|nofpclass|dead_on_return|initializes|addrspace)\s*\([^)]*\)",
+        " ",
+        s,
+    )
+    s = re.sub(r"\b(?:align|alignstack)\s+\d+\b", " ", s)
+    tokens: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i].isspace():
+            i += 1
+            continue
+        if s[i] in "{[<":
+            start = i
+            d_b = d_s = d_a = 0
+            while i < n:
+                ch = s[i]
+                if ch == "{":
+                    d_b += 1
+                elif ch == "}":
+                    d_b -= 1
+                elif ch == "[":
+                    d_s += 1
+                elif ch == "]":
+                    d_s -= 1
+                elif ch == "<":
+                    d_a += 1
+                elif ch == ">":
+                    d_a -= 1
+                i += 1
+                if d_b == 0 and d_s == 0 and d_a == 0:
+                    break
+            tokens.append(s[start:i])
+            continue
+        start = i
+        while i < n and not s[i].isspace():
+            i += 1
+        tok = s[start:i]
+        if tok not in _LLVM_PREFIX_AND_ATTR_WORDS:
+            tokens.append(tok)
+    return " ".join(tokens).strip()
+
+
+def validate_c_abi_signature(line: str, is_define: bool = False) -> None:
+    """
+    Enforce an explicit wasm32<->RV32 ILP32 ABI-compatible type allowlist on ALL
+    external C FFI declarations and C-facing definitions (rejecting `byval`/`sret`,
+    literal structs/arrays, named `%Type` aggregates, vectors `<N x T>`, `i128`, etc.).
+    Internal Blood (`fastcc`, `blood$*`, `__blood_*`) and LLVM (`llvm.*`) signatures are exempt.
+    """
+    clean = strip_llvm_comments_and_strings(line).strip()
+    if is_define:
+        if not clean.startswith("define "):
+            return
+    else:
+        if not clean.startswith("declare "):
+            return
+
+    m = FUNC_NAME_RE.search(clean)
+    if not m:
         return
-    fname = extract_func_name(line)
+    fname = m.group(1) or m.group(2) or ""
     if (
         not fname
         or fname.startswith("llvm.")
         or fname.startswith("__blood_")
         or fname.startswith("blood$")
+        or fname == "esp_app_main"
     ):
         return
-    if re.search(r"\b(?:byval|sret)\s*\(", line):
+
+    ret_prefix = clean[: m.start()]
+    if re.search(r"\bfastcc\b", ret_prefix):
+        return
+
+    open_p = m.end() - 1
+    depth = 0
+    close_p = -1
+    for idx in range(open_p, len(clean)):
+        if clean[idx] == "(":
+            depth += 1
+        elif clean[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                close_p = idx
+                break
+    if close_p < 0:
+        return
+    params_inner = clean[open_p + 1 : close_p]
+    sig_span = clean[: close_p + 1]
+
+    if re.search(r"\b(?:byval|sret|inalloca|preallocated)\b", sig_span):
         raise RuntimeError(
             f"Unsupported C FFI aggregate ABI in wasm32->RV32 retargeting for @{fname}: "
-            f"wasm32 and RV32 ILP32 disagree on byval/sret struct passing (`{line.strip()}`)"
+            f"wasm32 and RV32 ILP32 disagree on byval/sret/inalloca passing (`{line.strip()}`)"
         )
-    m = FUNC_NAME_RE.search(line)
-    if m:
-        ret_part = line[len("declare ") : m.start()]
-        if "{" in ret_part or "[" in ret_part:
+
+    ret_ty = _extract_core_llvm_type(ret_prefix)
+    if ret_ty not in SAFE_C_ABI_TYPES:
+        raise RuntimeError(
+            f"Unsupported C FFI return type `{ret_ty}` in wasm32->RV32 retargeting for @{fname}: "
+            f"only scalar/pointer C ABI types are allowed (`{line.strip()}`)"
+        )
+
+    for raw_param in _split_top_level_commas(params_inner):
+        pty = _extract_core_llvm_type(raw_param)
+        if pty not in SAFE_C_ABI_TYPES:
             raise RuntimeError(
-                f"Unsupported aggregate C FFI return type in wasm32->RV32 retargeting for @{fname}: "
-                f"`{line.strip()}`"
+                f"Unsupported C FFI parameter type `{pty}` in wasm32->RV32 retargeting for @{fname}: "
+                f"only scalar/pointer C ABI types are allowed (`{line.strip()}`)"
             )
-        # Check parameter list for direct aggregate types `{...}` or `[N x T]`
-        open_p = m.end() - 1
-        params = line[open_p:]
-        if "{" in params or "[" in params:
-            raise RuntimeError(
-                f"Unsupported aggregate C FFI parameter type in wasm32->RV32 retargeting for @{fname}: "
-                f"`{line.strip()}`"
-            )
+
+
+def has_live_wasm_intrinsic_ref(line: str, skip_declare: bool = False) -> bool:
+    """Return True only when an actual LLVM IR reference (not a comment or c\"...\" literal) names @llvm.wasm.*."""
+    clean = strip_llvm_comments_and_strings(line).strip()
+    if skip_declare and clean.startswith("declare "):
+        return False
+    return bool(re.search(r"@(?:\")?llvm\.wasm\.", clean))
 
 
 def extract_short_func_name(mangled: str) -> str:
@@ -400,316 +605,105 @@ def transform_function_header(
     return f"{header_prefix}{tail_s}{{"
 
 
-PHI_I64_RE = re.compile(
-    r"^(\s*)(%[A-Za-z0-9_$.]+)\s*=\s*phi\s+i64\s+\[\s*([^,\]]+),\s*(%[A-Za-z0-9_$.]+)\s*\],\s*\[\s*([^,\]]+),\s*(%[A-Za-z0-9_$.]+)\s*\]\s*$"
-)
-ADD_I64_CONST_RE = re.compile(
-    r"^(\s*)(%[A-Za-z0-9_$.]+)\s*=\s*add(?:\s+nuw|\s+nsw)*\s+i64\s+(%[A-Za-z0-9_$.]+),\s*(\d+)\s*$"
-)
-TRUNC_I64_I32_RE = re.compile(
-    r"^(\s*)(%[A-Za-z0-9_$.]+)\s*=\s*trunc(?:\s+nuw|\s+nsw)*\s+i64\s+(%[A-Za-z0-9_$.]+)\s+to\s+i32\s*$"
-)
-ICMP_I64_RE = re.compile(
-    r"^(\s*)(%[A-Za-z0-9_$.]+)\s*=\s*icmp(?:\s+samesign)?\s+(ult|ule|ugt|uge|eq|ne)\s+i64\s+(%[A-Za-z0-9_$.]+|\d+),\s*(%[A-Za-z0-9_$.]+|\d+)\s*$"
-)
-SUB_I64_RE = re.compile(
-    r"^(\s*)(%[A-Za-z0-9_$.]+)\s*=\s*sub(?:\s+nuw|\s+nsw)*\s+i64\s+(%[A-Za-z0-9_$.]+),\s*(%[A-Za-z0-9_$.]+)\s*$"
-)
-RANGE_I64_ARG_RE = re.compile(
-    r"i64\s+(?:noundef\s+)?range\(i64\s+0,\s*(\d+)\)\s+(%[A-Za-z0-9_$.]+)"
-)
-ZEXT_I32_I64_RE = re.compile(
-    r"^\s*(%[A-Za-z0-9_$.]+)\s*=\s*zext(?:\s+nneg)?\s+i32\s+"
-)
-
-
-def _replace_ssa_token(line: str, old: str, new: str) -> str:
-    return re.sub(rf"{re.escape(old)}(?![A-Za-z0-9_$.])", new, line)
-
-
-def _narrow_function_i64_loops(header: str, body: list[str]) -> tuple[list[str], int]:
-    """
-    Compact-32 SSA Loop Induction Narrowing Pass (implements RFC-004 on RV32):
-
-    Blood uses 64-bit `u64` for `for i in 0..slice.len()` ranges even on 32-bit targets.
-    LLVM's IndVarSimplify does not shrink `i64` PHIs down to `i32` on RV32, leaving 5-9
-    extra 64-bit carry/compare instructions in every tight loop.
-
-    This sound pass narrows canonical `i64` loop induction variables `%iv` starting at 0
-    with positive step K <= 1024 to native RV32 `i32` whenever:
-      - All bounds compared against `%iv`/`%iv_next` are proven <= 0xFFFF_FFFF
-        (via LLVM `range(i64 0, hi<=2^32)`, `icmp ult/ule i64 %b, const<=2^32`,
-        `zext i32`, or small constant), AND
-      - Every use of `%iv` and `%iv_next` is provably safe in 32 bits (`trunc to i32`,
-        `icmp` against a 32-bit-safe bound, `sub %bound - %iv` feeding `icmp`, or
-        the step `add` / `phi` itself).
-    """
-    # 1. Collect provably 32-bit-bounded i64 values (`0 <= v <= 0xFFFF_FFFF`)
-    u32_safe: set[str] = set()
-    for m in RANGE_I64_ARG_RE.finditer(header):
-        hi = int(m.group(1))
-        if hi <= 0x1_0000_0000:
-            u32_safe.add(m.group(2))
-    # Also trust Blood slice length args (`%arg_N_len`, always <= 2^32-1 on 32-bit targets)
-    for m in re.finditer(r"i64\s+[^,)]*?(%arg_\d+_len)(?![A-Za-z0-9_$.])", header):
-        u32_safe.add(m.group(1))
-
-    for line in body:
-        zm = ZEXT_I32_I64_RE.match(line)
-        if zm:
-            u32_safe.add(zm.group(1))
-        # Guarded entry checks like `icmp ult i64 %arg_3, 513` or `icmp ule i64 %arg_1, 4294967295`
-        im = ICMP_I64_RE.match(line)
-        if im:
-            pred, lhs, rhs = im.group(3), im.group(4), im.group(5)
-            if pred in ("ult", "ule") and lhs.startswith("%") and rhs.isdigit():
-                limit = int(rhs)
-                if (pred == "ult" and limit <= 0x1_0000_0000) or (pred == "ule" and limit <= 0xFFFF_FFFF):
-                    u32_safe.add(lhs)
-
-    def is_u32_bound(tok: str) -> bool:
-        if tok.isdigit():
-            return int(tok) <= 0xFFFF_FFFF
-        return tok in u32_safe
-
-    narrowed_count = 0
-    lines = list(body)
-
-    # Repeat to catch multi-IV loops (e.g. telemetry_parse_frames has both `off` and `f`)
-    for _pass in range(4):
-        changed = False
-        # Find entry block insertion point (first non-label line after entry block header)
-        entry_insert_idx = 0
-        for idx, l in enumerate(lines):
-            if LABEL_DEF_RE.match(l.strip()):
-                entry_insert_idx = idx + 1
-                break
-
-        # Locate candidate i64 loop PHIs starting at 0
-        candidates: list[tuple[int, str, str, str, str, int, int]] = []
-        for idx, l in enumerate(lines):
-            pm = PHI_I64_RE.match(l)
-            if not pm:
-                continue
-            iv = pm.group(2)
-            v1, b1, v2, b2 = pm.group(3).strip(), pm.group(4), pm.group(5).strip(), pm.group(6)
-            if v1 == "0" and v2.startswith("%"):
-                iv_next, pre_bb, latch_bb = v2, b1, b2
-            elif v2 == "0" and v1.startswith("%"):
-                iv_next, pre_bb, latch_bb = v1, b2, b1
-            else:
-                continue
-
-            # Find defining instruction for iv_next: `%iv_next = add nuw [nsw] i64 %iv, K`
-            add_idx = -1
-            step = 0
-            for j, al in enumerate(lines):
-                am = ADD_I64_CONST_RE.match(al)
-                if am and am.group(2) == iv_next and am.group(3) == iv:
-                    k = int(am.group(4))
-                    if 1 <= k <= 1024:
-                        add_idx = j
-                        step = k
-                        break
-            if add_idx != -1:
-                candidates.append((idx, iv, iv_next, pre_bb, latch_bb, add_idx, step))
-
-        for phi_idx, iv, iv_next, pre_bb, latch_bb, add_idx, step in candidates:
-            iv_pat = re.compile(rf"{re.escape(iv)}(?![A-Za-z0-9_$.])")
-            next_pat = re.compile(rf"{re.escape(iv_next)}(?![A-Za-z0-9_$.])")
-
-            # Verify EVERY use of iv and iv_next across the entire function is 32-bit-safe!
-            safe = True
-            has_u32_exit_guard = False
-            trunc_lines: list[tuple[int, str, str]] = []  # (line_idx, dst, src_var)
-            icmp_lines: list[tuple[int, str, str, str, str, str]] = []  # (idx, indent, dst, pred, lhs, rhs)
-            sub_lines: list[tuple[int, str, str, str, str]] = []  # (idx, indent, dst, lhs, rhs)
-            sub_vars: set[str] = set()
-            needed_trunc_bounds: set[str] = set()
-
-            for j, l in enumerate(lines):
-                if j == phi_idx or j == add_idx:
-                    continue
-                uses_iv = bool(iv_pat.search(l))
-                uses_next = bool(next_pat.search(l))
-                if not uses_iv and not uses_next:
-                    continue
-
-                tm = TRUNC_I64_I32_RE.match(l)
-                if tm and tm.group(3) in (iv, iv_next):
-                    trunc_lines.append((j, tm.group(2), tm.group(3)))
-                    continue
-
-                im = ICMP_I64_RE.match(l)
-                if im:
-                    indent, dst, pred, lhs, rhs = im.group(1), im.group(2), im.group(3), im.group(4), im.group(5)
-                    other = rhs if lhs in (iv, iv_next) else (lhs if rhs in (iv, iv_next) else None)
-                    if other is not None and is_u32_bound(other):
-                        icmp_lines.append((j, indent, dst, pred, lhs, rhs))
-                        if other.startswith("%"):
-                            needed_trunc_bounds.add(other)
-                        if pred in ("ult", "ule", "ugt", "uge", "ne"):
-                            has_u32_exit_guard = True
-                        continue
-
-                sm = SUB_I64_RE.match(l)
-                if sm and sm.group(4) in (iv, iv_next) and is_u32_bound(sm.group(3)):
-                    indent, dst, lhs, rhs = sm.group(1), sm.group(2), sm.group(3), sm.group(4)
-                    sub_lines.append((j, indent, dst, lhs, rhs))
-                    sub_vars.add(dst)
-                    needed_trunc_bounds.add(lhs)
-                    continue
-
-                # Any other use (e.g., 64-bit mul/store/call) -> abort narrowing this IV safely
-                safe = False
-                break
-
-            # Also verify every `sub` result is only used by `icmp` against a u32 constant
-            sub_icmp_lines: list[tuple[int, str, str, str, str, str]] = []
-            if safe and sub_vars:
-                for sv in sub_vars:
-                    sv_pat = re.compile(rf"{re.escape(sv)}(?![A-Za-z0-9_$.])")
-                    for j, l in enumerate(lines):
-                        if any(j == s[0] for s in sub_lines):
-                            continue
-                        if not sv_pat.search(l):
-                            continue
-                        im = ICMP_I64_RE.match(l)
-                        if im:
-                            indent, dst, pred, lhs, rhs = im.group(1), im.group(2), im.group(3), im.group(4), im.group(5)
-                            other = rhs if lhs == sv else (lhs if rhs == sv else None)
-                            if other is not None and is_u32_bound(other):
-                                sub_icmp_lines.append((j, indent, dst, pred, lhs, rhs))
-                                if other.startswith("%"):
-                                    needed_trunc_bounds.add(other)
-                                continue
-                        safe = False
-                        break
-                    if not safe:
-                        break
-
-            # For step > 1, ensure no 32-bit wrap before guard (guard must be well below 2^32 - step)
-            if not safe or not has_u32_exit_guard:
-                continue
-
-            # All checks passed -> apply sound i64 -> i32 narrowing!
-            iv32 = f"{iv}.c32"
-            next32 = f"{iv_next}.c32"
-            bound_map: dict[str, str] = {}
-            entry_truncs: list[str] = []
-            after_def_truncs: dict[int, list[str]] = {}
-
-            for b in sorted(needed_trunc_bounds):
-                b32 = f"{b}.c32_{narrowed_count}"
-                bound_map[b] = b32
-                trunc_stmt = f"  {b32} = trunc i64 {b} to i32"
-                # Place trunc right after `b`'s definition (or after block PHIs) so SSA dominance always holds!
-                def_idx: int | None = None
-                for k, l in enumerate(lines):
-                    if l.lstrip().startswith(f"{b} = "):
-                        def_idx = k
-                        break
-                if def_idx is None:
-                    entry_truncs.append(trunc_stmt)
-                else:
-                    ins = def_idx
-                    # If `b` is a phi, advance past any contiguous phis in the same block
-                    while ins + 1 < len(lines) and "= phi " in lines[ins + 1]:
-                        ins += 1
-                    after_def_truncs.setdefault(ins, []).append(trunc_stmt)
-
-            # Rewrite PHI and ADD
-            phi_indent = PHI_I64_RE.match(lines[phi_idx]).group(1)  # type: ignore[union-attr]
-            lines[phi_idx] = f"{phi_indent}{iv32} = phi i32 [ {next32}, {latch_bb} ], [ 0, {pre_bb} ]"
-            add_indent = ADD_I64_CONST_RE.match(lines[add_idx]).group(1)  # type: ignore[union-attr]
-            lines[add_idx] = f"{add_indent}{next32} = add nuw i32 {iv32}, {step}"
-
-            # Rewrite icmp uses
-            def map_op(tok: str) -> str:
-                if tok == iv:
-                    return iv32
-                if tok == iv_next:
-                    return next32
-                if tok in bound_map:
-                    return bound_map[tok]
-                return tok
-
-            for j, indent, dst, pred, lhs, rhs in icmp_lines:
-                lines[j] = f"{indent}{dst} = icmp {pred} i32 {map_op(lhs)}, {map_op(rhs)}"
-
-            for j, indent, dst, lhs, rhs in sub_lines:
-                lines[j] = f"{indent}{dst}.c32 = sub nuw i32 {map_op(lhs)}, {map_op(rhs)}"
-
-            for j, indent, dst, pred, lhs, rhs in sub_icmp_lines:
-                nlhs = f"{lhs}.c32" if lhs in sub_vars else map_op(lhs)
-                nrhs = f"{rhs}.c32" if rhs in sub_vars else map_op(rhs)
-                lines[j] = f"{indent}{dst} = icmp {pred} i32 {nlhs}, {nrhs}"
-
-            # Replace trunc destinations with direct i32 value across all lines, then remove trunc line
-            remove_indices: set[int] = set()
-            for j, dst, src_var in trunc_lines:
-                repl = iv32 if src_var == iv else next32
-                remove_indices.add(j)
-                for k in range(len(lines)):
-                    if k != j:
-                        lines[k] = _replace_ssa_token(lines[k], dst, repl)
-
-            # Insert truncs at their exact SSA-dominating points (adjusting for removals)
-            new_lines: list[str] = []
-            for k, l in enumerate(lines):
-                if k == entry_insert_idx:
-                    new_lines.extend(entry_truncs)
-                if k not in remove_indices:
-                    new_lines.append(l)
-                if k in after_def_truncs:
-                    new_lines.extend(after_def_truncs[k])
-
-            lines = new_lines
-            narrowed_count += 1
-            changed = True
-            break  # Restart scan on updated line indices
-
-        if not changed:
-            break
-
-    return lines, narrowed_count
-
-
-def compact32_narrow_module_ir(ir_text: str) -> tuple[str, int]:
-    """Run Compact-32 SSA loop induction narrowing across all functions in an LLVM IR module."""
-    lines = ir_text.splitlines()
-    out: list[str] = []
-    i = 0
-    n = len(lines)
-    total_narrowed = 0
-
-    while i < n:
-        line = lines[i]
-        if line.startswith("define ") and line.rstrip().endswith("{"):
-            header = line
-            body: list[str] = []
-            i += 1
-            while i < n:
-                bline = lines[i]
-                body.append(bline)
-                i += 1
-                if bline.strip() == "}":
-                    break
-            new_body, cnt = _narrow_function_i64_loops(header, body)
-            total_narrowed += cnt
-            out.append(header)
-            out.extend(new_body)
-            continue
-        out.append(line)
-        i += 1
-
-    return "\n".join(out) + "\n", total_narrowed
-
-
 def extract_clang_target_features(ll_text: str) -> str:
     """Read the exact target-features string Clang emits so LLVM Full-LTO inlines seamlessly across C and Blood IR."""
     m = re.search(r'"target-features"="([^"]*)"', ll_text)
     return m.group(1) if m else RV32_FEATURES
+
+
+def _analyze_user_shard_functions(
+    ir_text: str,
+    iram_patterns: list[str],
+    flash_patterns: list[str],
+    noinline_patterns: list[str],
+) -> dict[str, dict[str, object]]:
+    """Extract function classification metadata and callee edges from one IR shard."""
+    lines = ir_text.splitlines()
+    n = len(lines)
+    i = 0
+    recs: dict[str, dict[str, object]] = {}
+    while i < n:
+        hdr = split_define_header(lines[i])
+        if hdr is None:
+            i += 1
+            continue
+        header_prefix, header_attrs = hdr
+        fname = extract_func_name(header_prefix)
+        body: list[str] = []
+        i += 1
+        while i < n:
+            bline = lines[i]
+            body.append(bline)
+            i += 1
+            if bline.strip() == "}":
+                break
+        body_text = "\n".join(body)
+        force_flash = any(p in fname for p in flash_patterns)
+        force_noinline = any(p in fname for p in noinline_patterns)
+        explicit_hot = is_explicit_hot(fname, iram_patterns)
+        calls_cold_io = ("@esp_uart_" in body_text) or ("@esp_bench_report" in body_text) or ("@ets_printf" in body_text)
+        cold = is_cold_heuristic(fname, header_attrs) or calls_cold_io
+        has_loop = body_has_loop_backedge(body)
+        has_explicit_inline = ("alwaysinline" in header_attrs) or ("inlinehint" in header_attrs)
+        is_small_leaf = (
+            (((not has_loop) and (len(body) <= 60)) or has_explicit_inline)
+            and (not cold)
+            and (not force_noinline)
+        )
+        callees = set(m.group(1) or m.group(2) for m in CALL_TARGET_RE.finditer(body_text))
+        recs[fname] = {
+            "force_flash": force_flash,
+            "force_noinline": force_noinline,
+            "explicit_hot": explicit_hot,
+            "cold": cold,
+            "has_loop": has_loop,
+            "has_explicit_inline": has_explicit_inline,
+            "is_small_leaf": is_small_leaf,
+            "callees": callees,
+        }
+    return recs
+
+
+def compute_cross_shard_hot_set(
+    user_shard_texts: list[str],
+    tiering: str,
+    iram_patterns: list[str],
+    flash_patterns: list[str],
+    noinline_patterns: list[str],
+) -> set[str]:
+    """
+    Compute the full transitive closure of hot user functions across ALL user IR
+    shards (unbounded fixed-point BFS, no pass cap and no shard boundary wall).
+    """
+    if tiering != "auto":
+        return set()
+    all_recs: dict[str, dict[str, object]] = {}
+    for txt in user_shard_texts:
+        all_recs.update(_analyze_user_shard_functions(txt, iram_patterns, flash_patterns, noinline_patterns))
+
+    hot_set: set[str] = set()
+    queue: list[str] = []
+    for fname, rec in all_recs.items():
+        if rec["force_flash"]:
+            continue
+        if rec["explicit_hot"] or ((not rec["cold"]) and rec["has_loop"]):
+            hot_set.add(fname)
+            queue.append(fname)
+
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        rec = all_recs[cur]
+        for callee in rec["callees"]:  # type: ignore[attr-defined]
+            crec = all_recs.get(callee)
+            if not crec or callee in hot_set:
+                continue
+            if crec["cold"] or crec["force_flash"] or crec["is_small_leaf"]:
+                continue
+            hot_set.add(callee)
+            queue.append(callee)
+    return hot_set
 
 
 def retarget_blood_shard(
@@ -723,6 +717,7 @@ def retarget_blood_shard(
     cold_funcs: list[str],
     target_features: str = RV32_FEATURES,
     force_all_minsize: bool = False,
+    cross_shard_hot: set[str] | None = None,
 ) -> tuple[str, int, int]:
     """Retarget a single Blood LLVM IR shard from wasm32-unknown-unknown to RV32IMAC."""
     bounds_traps = 0
@@ -763,7 +758,7 @@ def retarget_blood_shard(
                 items.append(("raw", line))
                 i += 1
                 continue
-            validate_c_abi_decl(line)
+            validate_c_abi_signature(line, is_define=False)
             items.append(("raw", line))
             i += 1
             continue
@@ -775,13 +770,14 @@ def retarget_blood_shard(
 
         hdr = split_define_header(line)
         if hdr is not None:
+            validate_c_abi_signature(line, is_define=True)
             header_prefix, header_attrs = hdr
             fname = extract_func_name(header_prefix)
             body: list[str] = []
             i += 1
             while i < n:
                 bline = lines[i]
-                if is_user_shard and "@llvm.wasm." in bline:
+                if is_user_shard and has_live_wasm_intrinsic_ref(bline, skip_declare=True):
                     wasm_live_uses.append(f"{fname}: {bline.strip()}")
                 if "@llvm.threadlocal.address.p0(" in bline:
                     bline = re.sub(
@@ -810,7 +806,7 @@ def retarget_blood_shard(
             + "\n  ".join(wasm_live_uses[:5])
         )
 
-    # Pass 2: deterministic Hot-IRAM / Cold-Flash classification + hot-callee propagation
+    # Pass 2: deterministic Hot-IRAM / Cold-Flash classification + unbounded hot-callee propagation
     fn_records: dict[str, dict[str, object]] = {}
     for kind, payload in items:
         if kind != "fn":
@@ -873,6 +869,10 @@ def retarget_blood_shard(
             elif is_user_shard and has_loop:
                 rec["section"] = ".iram1.text"
                 rec["add_minsize"] = False
+            elif is_user_shard and cross_shard_hot is not None and fname in cross_shard_hot and (not is_small_leaf):
+                rec["section"] = ".iram1.text"
+                rec["add_minsize"] = False
+                rec["promoted_hot"] = True
             elif is_small_leaf:
                 rec["section"] = ".flash.text"
                 rec["add_minsize"] = False
@@ -880,26 +880,23 @@ def retarget_blood_shard(
                 rec["section"] = ".flash.text"
                 rec["add_minsize"] = True
 
-    # In auto mode, promote non-cold user callees of Hot-IRAM functions into .iram1.text
-    # (deterministic fixed-point propagation so hot loops never jump to slow XIP Flash!)
+    # Unbounded fixed-point BFS over callees within this shard (handles standalone calls too)
     if tiering == "auto" and is_user_shard:
-        for _ in range(4):
-            promoted = False
-            for fname, rec in fn_records.items():
-                if rec["section"] != ".iram1.text":
+        queue = [fn for fn, rec in fn_records.items() if rec["section"] == ".iram1.text"]
+        head = 0
+        while head < len(queue):
+            cur = queue[head]
+            head += 1
+            for callee in fn_records[cur]["callees"]:  # type: ignore[attr-defined]
+                crec = fn_records.get(callee)
+                if not crec or crec["section"] == ".iram1.text":
                     continue
-                for callee in rec["callees"]:  # type: ignore[attr-defined]
-                    crec = fn_records.get(callee)
-                    if not crec or crec["section"] == ".iram1.text":
-                        continue
-                    if crec["cold"] or crec["force_flash"] or crec["is_small_leaf"]:
-                        continue
-                    crec["section"] = ".iram1.text"
-                    crec["add_minsize"] = False
-                    crec["promoted_hot"] = True
-                    promoted = True
-            if not promoted:
-                break
+                if crec["cold"] or crec["force_flash"] or crec["is_small_leaf"]:
+                    continue
+                crec["section"] = ".iram1.text"
+                crec["add_minsize"] = False
+                crec["promoted_hot"] = True
+                queue.append(callee)
 
     out: list[str] = []
     for kind, payload in items:
@@ -943,13 +940,25 @@ def retarget_blood_shard(
     return "\n".join(out) + "\n", bounds_traps, overflow_traps
 
 
+def _global_has_external_linkage(line: str) -> bool:
+    """Inspect only the linkage prefix between `=` and `global`/`constant` (never string contents)."""
+    m = GLOBAL_DEF_PREFIX_RE.match(line)
+    if not m:
+        return False
+    rhs = m.group(2)
+    kw_m = re.search(r"\b(global|constant)\b", rhs)
+    if not kw_m:
+        return False
+    return bool(re.search(r"\bexternal\b", rhs[: kw_m.start()]))
+
+
 def extract_entry_symbol_and_data(entry_ll: str, entry: str | None = None) -> tuple[str, str]:
     """
     From Blood's 0004-entry.ll:
-      - Locate and validate the exact mangled Blood entry function (`@blood$...<entry>$...`)
+      - Locate and validate the exact mangled Blood entry function (`@blood$<pkg>_<entry>$<hex>`)
+      - Reject missing OR ambiguous matches cleanly
       - Verify its declaration is zero-arg `fastcc` returning `i8` or `void`
-      - Preserve all non-external constant/global definitions while replacing the wasm host
-        `_start`/`main` glue with `@esp_app_main()`.
+      - Preserve all non-external constant/global definitions (parsing linkage separately from string data)
     """
     candidates = re.findall(
         r"call\s+(?:fastcc\s+)?(?:zeroext\s+|noundef\s+)?(i8|void)\s+(@blood\$[^\s(]+)\(\s*\)",
@@ -958,19 +967,47 @@ def extract_entry_symbol_and_data(entry_ll: str, entry: str | None = None) -> tu
     if not candidates:
         raise RuntimeError("Could not find zero-argument Blood entry call target in 0004-entry.ll")
 
+    seen_syms: set[str] = set()
+    uniq_candidates: list[tuple[str, str]] = []
+    for ret_ty, sym in candidates:
+        if sym not in seen_syms:
+            seen_syms.add(sym)
+            uniq_candidates.append((ret_ty, sym))
+
     matched: list[tuple[str, str]] = []
     if entry:
-        entry_re = re.compile(rf"(?:^|[_$.]){re.escape(entry)}\$[0-9a-f]+$")
-        for ret_ty, sym in candidates:
-            if entry_re.search(sym[1:]):
-                matched.append((ret_ty, sym))
+        root_ns = entry.split(".", 1)[0]
+        exact_re = re.compile(rf"^blood\${re.escape(root_ns)}_{re.escape(entry)}\$[0-9a-f]+$")
+        pkg_re = re.compile(rf"^blood\$(?:[A-Za-z0-9]+_)?{re.escape(entry)}\$[0-9a-f]+$")
+        pkg_u_re = re.compile(rf"^blood\$[A-Za-z0-9_]+_{re.escape(entry)}\$[0-9a-f]+$")
+
+        exact_hits = [(r, s) for r, s in uniq_candidates if exact_re.match(s[1:])]
+        if exact_hits:
+            matched = exact_hits
+        else:
+            pkg_hits = [(r, s) for r, s in uniq_candidates if pkg_re.match(s[1:])]
+            if pkg_hits:
+                matched = pkg_hits
+            else:
+                matched = [(r, s) for r, s in uniq_candidates if pkg_u_re.match(s[1:])]
+
         if not matched:
-            avail = ", ".join(s for _, s in candidates)
+            avail = ", ".join(s for _, s in uniq_candidates)
             raise RuntimeError(
                 f"Entry `{entry}` not found in 0004-entry.ll (found calls: {avail})"
             )
+        if len(matched) > 1:
+            ambig = ", ".join(s for _, s in matched)
+            raise RuntimeError(
+                f"Ambiguous entry `{entry}` in 0004-entry.ll (matched multiple symbols: {ambig})"
+            )
     else:
-        matched = candidates
+        if len(uniq_candidates) > 1:
+            ambig = ", ".join(s for _, s in uniq_candidates)
+            raise RuntimeError(
+                f"Ambiguous entry in 0004-entry.ll without explicit entry name (found: {ambig})"
+            )
+        matched = uniq_candidates
 
     ret_ty, entry_sym = matched[0]
     decl_re = re.compile(
@@ -986,7 +1023,7 @@ def extract_entry_symbol_and_data(entry_ll: str, entry: str | None = None) -> tu
 
     kept_lines: list[str] = [RV32_DATALAYOUT, RV32_TRIPLE]
     for line in entry_ll.splitlines():
-        if line.startswith("@") and "=" in line and "external" not in line:
+        if line.startswith("@") and "=" in line and not _global_has_external_linkage(line):
             kept_lines.append(strip_global_thread_local(line))
 
     if ret_i8:
@@ -1033,7 +1070,6 @@ def build_blood_esp32c6(
     flash_patterns: list[str] | None = None,
     noinline_patterns: list[str] | None = None,
     keep_ir: bool = False,
-    experimental_compact32: bool = False,
     opt_label: str | None = None,
 ) -> BuildStats:
     if not SAFE_NAME_RE.match(name) or ".." in name:
@@ -1132,12 +1168,30 @@ def build_blood_esp32c6(
         )
     esp_intr_ll.write_text(intr_text)
 
-    for ll_file in sorted(ir_dir.glob("*.ll")):
+    all_ll_files = sorted(ir_dir.glob("*.ll"))
+    shard_entries: list[tuple[Path, str, bool]] = []
+    for ll_file in all_ll_files:
         fname = ll_file.name
-        # Skip wasm runtime shard (replaced by blood_rt_embedded.ll)
         if fname.endswith("-rt.ll"):
             continue
-        text = ll_file.read_text()
+        is_user = (
+            ("shard_" in fname)
+            and ("shard_std_" not in fname)
+            and ("const_shard" not in fname)
+            and ("glue_shard" not in fname)
+        )
+        shard_entries.append((ll_file, ll_file.read_text(), is_user))
+
+    cross_shard_hot = compute_cross_shard_hot_set(
+        [text for ll_f, text, is_u in shard_entries if is_u and not ll_f.name.endswith("-entry.ll")],
+        tiering=tiering,
+        iram_patterns=iram_patterns,
+        flash_patterns=flash_patterns,
+        noinline_patterns=noinline_patterns,
+    )
+
+    for ll_file, text, is_user in shard_entries:
+        fname = ll_file.name
         if fname.endswith("-entry.ll"):
             _, wrapper_ll = extract_entry_symbol_and_data(text, entry=entry)
             out_ll = rv32_ir_dir / fname
@@ -1145,7 +1199,6 @@ def build_blood_esp32c6(
             link_inputs.append(str(out_ll))
             continue
 
-        is_user = ("shard_" in fname) and ("shard_std_" not in fname) and ("const_shard" not in fname) and ("glue_shard" not in fname)
         new_text, btraps, otraps = retarget_blood_shard(
             text,
             is_user_shard=is_user,
@@ -1157,6 +1210,7 @@ def build_blood_esp32c6(
             cold_funcs=cold_funcs,
             target_features=clang_features,
             force_all_minsize=force_all_minsize,
+            cross_shard_hot=cross_shard_hot,
         )
         if is_user:
             user_bounds_traps += btraps
@@ -1172,14 +1226,14 @@ def build_blood_esp32c6(
     # Stage 3: Full-LTO Merge + Verify + Internalize + GlobalDCE + LLVM 23 Optimizer
     t2 = time.perf_counter()
     linked_bc = work_dir / f"{name}_linked.bc"
-    opt_stage1_bc = work_dir / f"{name}_opt1.bc"
-    opt_stage1_ll = work_dir / f"{name}_opt1.ll"
-    opt_c32_ll = work_dir / f"{name}_c32.ll"
+    opt_ll = work_dir / f"{name}_opt.ll"
     opt_bc = work_dir / f"{name}_opt.bc"
 
     run_cmd(["llvm-link", "-o", str(linked_bc)] + link_inputs)
 
     # Preserve only hardware entry points and app descriptor so ALL dead std/rt code disappears!
+    # Division libcalls stay alive through opt so llc can synthesize them if needed, and
+    # rust-lld --gc-sections drops unused ESP_FLASH_FN(__*di3) sections at link time.
     keep_syms = ",".join([
         "esp_app_main",
         "esp_early_hw_init",
@@ -1204,28 +1258,18 @@ def build_blood_esp32c6(
         f"-passes={opt_pipeline}",
         str(linked_bc),
         "-o",
-        str(opt_stage1_bc),
+        str(opt_bc),
     ])
 
-    if experimental_compact32:
-        # Opt-in experimental SSA i64->i32 loop narrowing (disabled by default; not sound for general IR)
-        run_cmd(["llvm-dis", str(opt_stage1_bc), "-o", str(opt_stage1_ll)])
-        c32_text, _narrowed_loops = compact32_narrow_module_ir(opt_stage1_ll.read_text())
-        opt_c32_ll.write_text(c32_text)
-        run_cmd([
-            "opt",
-            f"-passes=verify,default<{opt_pass_level}>,globaldce,verify",
-            str(opt_c32_ll),
-            "-o",
-            str(opt_bc),
-        ])
-    else:
-        opt_bc = opt_stage1_bc
-
-    # Verify no @llvm.wasm.* intrinsics survived internalize+globaldce into live RV32 code
-    run_cmd(["llvm-dis", str(opt_bc), "-o", str(opt_stage1_ll)])
-    post_dce_ir = opt_stage1_ll.read_text()
-    live_wasm = [l.strip() for l in post_dce_ir.splitlines() if "@llvm.wasm." in l]
+    # Verify no live @llvm.wasm.* intrinsic references survived internalize+globaldce
+    # (string constants and comments are excluded via strip_llvm_comments_and_strings)
+    run_cmd(["llvm-dis", str(opt_bc), "-o", str(opt_ll)])
+    post_dce_ir = opt_ll.read_text()
+    live_wasm = [
+        l.strip()
+        for l in post_dce_ir.splitlines()
+        if has_live_wasm_intrinsic_ref(l, skip_declare=False)
+    ]
     if live_wasm:
         raise RuntimeError(
             "Unsupported @llvm.wasm.* intrinsic(s) survived dead-code elimination into live RV32 code:\n  "
@@ -1332,11 +1376,6 @@ def main() -> int:
     ap.add_argument("--flash-fn", action="append", default=[], help="Substring pattern forcing functions into .flash.text")
     ap.add_argument("--noinline-fn", action="append", default=[], help="Substring pattern marking functions noinline")
     ap.add_argument("--keep-ir", action="store_true", help="Keep optimized LLVM IR (.ll) in output directory")
-    ap.add_argument(
-        "--experimental-compact32",
-        action="store_true",
-        help="Opt-in experimental i64->i32 loop narrowing (OFF by default; not sound for general IR)",
-    )
     ap.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
     ap.add_argument("--json", action="store_true", help="Print JSON build report")
     args = ap.parse_args()
@@ -1352,7 +1391,6 @@ def main() -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
-        experimental_compact32=args.experimental_compact32,
         opt_label=args.opt_label,
     )
 

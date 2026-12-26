@@ -90,14 +90,24 @@ def generate_report(data: dict) -> str:
         ("Blood `flash` (Flash) vs. C++20 idiomatic (`cpp_o3`, Flash)", bf, v("cpp_o3")["cycles_median"]),
     ]
 
+    total_measurements = sum(
+        len(v(vid)["cycles_all_runs"][k])
+        for vid in all_ids
+        for k, _ in ALL_WORKLOADS
+    )
+    run_counts = sorted({len(v(vid)["cycles_all_runs"]["crc32_slice"]) for vid in all_ids})
+    runs_desc = str(run_counts[0]) if len(run_counts) == 1 else "/".join(str(x) for x in run_counts)
+    blood_req_traps = v("blood_auto")["traps"].get("kernel_requires_trap_calls", 0)
+
     lines: list[str] = [
         "# ESP32-C6 Hardware-in-the-Loop Benchmark Report (`blood-esp`)",
         "",
         "*(Auto-generated from [`results/raw/esp32c6_bench_results.json`](raw/esp32c6_bench_results.json) by [`bench/generate_report.py`](../bench/generate_report.py).)*",
         "",
         f"- **Measured Silicon:** Physical ESP32-C6 (QFN40, rev v0.2), 160 MHz HP RV32IMAC core, 16 MB QSPI Flash (DIO 80 MHz), 512 KB HP SRAM.",
-        f"- **Toolchains:** `{meta.get('blood', 'unknown')}` (sound default pipeline, no experimental Compact-32), `{meta.get('rustc', 'unknown')}`, `{meta.get('clang', 'unknown')}`, `{meta.get('esptool', 'unknown')}`.",
-        f"- **Methodology:** All {len(all_ids)} binaries share `compiler/rt/` startup, 160 MHz PLL setup, `CSR_PCCR_MACHINE` (`0x7e2`) hardware cycle counter, `Cache_Invalidate_ICache_Items`, and `esp32c6.ld`. Each binary was flashed and reset {meta.get('runs_per_variant', 3)} times ({len(all_ids) * int(meta.get('runs_per_variant', 3)) * 7} total silicon measurements); all 7 reference checksums were verified bit-for-bit on every run.",
+        f"- **Toolchains:** `{meta.get('blood', 'unknown')}` (`opt -passes=default<O3>` / `default<O2>` + `optsize minsize` on cold/Oz functions), `{meta.get('rustc', 'unknown')}` (`-C lto=fat`), `{meta.get('clang', 'unknown')}` (`clang++ -emit-llvm` + `llvm-link` + `clang -O3`/`-Oz` bitcode LTO), `{meta.get('esptool', 'unknown')}`.",
+        f"- **Provenance:** Git revision `{meta.get('git_head', 'unknown')}` (timestamp `{meta.get('timestamp_utc', 'unknown')}`, partial_merge=`{meta.get('partial_merge', False)}`).",
+        f"- **Methodology:** All {len(all_ids)} binaries share `compiler/rt/` startup, 160 MHz PLL setup, `CSR_PCCR_MACHINE` (`0x7e2`) hardware cycle counter, `Cache_Invalidate_ICache_Items`, and `esp32c6.ld`. Each binary was flashed and reset {runs_desc} times ({total_measurements} total silicon measurements); all 7 reference checksums were verified bit-for-bit on every run.",
         "",
         "---",
         "",
@@ -150,10 +160,10 @@ def generate_report(data: dict) -> str:
         "",
         "## 3. Code Size, SRAM, Bounds Checks, and Artifact Integrity",
         "",
-        "Kernel bounds-check count inspects the 10 timed benchmark functions (`llvm-objdump -d`); whole-image bounds checks include wrapper/setup code. Blood kernels emit 0 inner bounds checks (with 3 one-time entry `requires` precondition checks on `crc32_compute`, `dsp_fir_q15_kernel`, and `run_sm_pass`) and bound slice lengths via `requires len <= 0xFFFF_FFFF` with `u32` loop counters to avoid RV32 64-bit induction overhead cleanly without unsound IR narrowing (raw `u64` loops without that pattern measure 860,466 cycles on `crc32_slice` and 1,229,201 on `fnv1a_4k`). Static `.dram0.bss` reflects C++/Rust placing benchmark arrays statically (~13.5 KB) while Blood allocates each workload's working buffers (~4–5 KB peak) on the stack; all variants share the same linker-reserved `.dram0.heap` (8 KB) + `.dram0.arena` (8 KB) pool.",
+        f"Kernel bounds-check and `requires`-trap counts inspect the 10 timed benchmark functions (`llvm-objdump -d`); whole-image bounds checks include wrapper/setup code. `blood_auto` emits 0 inner kernel bounds checks and {blood_req_traps} one-time entry `requires` precondition trap calls across the 10 kernels, bounding slice lengths via `requires len <= 0xFFFF_FFFF` with `u32` loop counters to avoid RV32 64-bit induction overhead cleanly. Static `.dram0.bss` reflects C++/Rust placing benchmark arrays statically while Blood allocates each workload's working buffers on the stack; all variants share the same linker-reserved `.dram0.heap` (8 KB) + `.dram0.arena` (8 KB) pool.",
         "",
-        "| Variant | `.flash.text` | `.iram1.text` | Total Code | `.flash.rodata` (+appdesc) | `.dram0.bss` | Kernel Bounds Calls | Total Bounds Calls | Max Run Jitter (cyc) | ELF SHA-256 (short) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Variant | `.flash.text` | `.iram1.text` | Total Code | `.flash.rodata` (+appdesc) | `.dram0.bss` | Kernel Bounds | Kernel Requires | Total Bounds | Max Run Jitter (cyc) | ELF SHA-256 (short) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ])
     for vid in all_ids:
         r = v(vid)
@@ -163,11 +173,12 @@ def generate_report(data: dict) -> str:
         ro = s.get(".flash.rodata", 0) + s.get(".flash.appdesc", 0)
         bss = s.get(".dram0.bss", 0)
         kb = r["traps"]["kernel_bounds_check_calls"]
+        kr = r["traps"].get("kernel_requires_trap_calls", 0)
         tb = r["traps"]["bounds_check_calls"]
         max_j = max(max(runs) - min(runs) for runs in r["cycles_all_runs"].values())
         sha = r.get("elf_sha256", "")[:12]
         lines.append(
-            f"| `{vid}` | {fmt_int(ft)} B | {fmt_int(it)} B | {fmt_int(ft + it)} B | {fmt_int(ro)} B | {fmt_int(bss)} B | {kb} | {tb} | {fmt_int(max_j)} | `{sha}` |"
+            f"| `{vid}` | {fmt_int(ft)} B | {fmt_int(it)} B | {fmt_int(ft + it)} B | {fmt_int(ro)} B | {fmt_int(bss)} B | {kb} | {kr} | {tb} | {fmt_int(max_j)} | `{sha}` |"
         )
 
     lines.extend([

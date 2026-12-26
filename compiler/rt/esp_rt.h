@@ -13,9 +13,10 @@ extern "C" {
  * Shared identically by Blood, Rust, and C++ benchmarks for 100% fair HIL tests.
  * ============================================================================ */
 
-#define ESP_IRAM_ATTR     __attribute__((section(".iram1.text")))
-#define ESP_IRAM_FN(name) __attribute__((section(".iram1.text." #name)))
-#define ESP_FLASH_ATTR    __attribute__((section(".flash.text")))
+#define ESP_IRAM_ATTR      __attribute__((section(".iram1.text")))
+#define ESP_IRAM_FN(name)  __attribute__((section(".iram1.text." #name)))
+#define ESP_FLASH_ATTR     __attribute__((section(".flash.text")))
+#define ESP_FLASH_FN(name) __attribute__((section(".flash.text." #name)))
 #define ESP_NOINLINE   __attribute__((noinline))
 
 /* Volatile MMIO access (inlined to single lw/sw via Full-LTO) */

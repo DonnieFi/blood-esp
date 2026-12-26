@@ -122,7 +122,8 @@ def monitor_serial(
         deadline = time.time() + timeout if timeout > 0 else float("inf")
         marker_b = stop_marker.encode("utf-8") if stop_marker else None
         matched = marker_b is None
-        keep_full = not (stream and timeout <= 0 and marker_b is None)
+        indefinite_stream = stream and timeout <= 0
+        rolling_window = max(len(marker_b) * 2, 256) if marker_b else 0
         try:
             while time.time() < deadline:
                 r, _, _ = select.select([fd], [], [], 0.1)
@@ -132,15 +133,23 @@ def monitor_serial(
                     except BlockingIOError:
                         continue
                     if chunk:
-                        if keep_full:
-                            buf.extend(chunk)
                         if stream:
                             sys.stdout.write(chunk.decode("utf-8", errors="replace"))
                             sys.stdout.flush()
-                        if marker_b and marker_b in buf:
-                            matched = True
-                            time.sleep(0.05)
-                            break
+                        if not indefinite_stream:
+                            buf.extend(chunk)
+                            if marker_b and marker_b in buf:
+                                matched = True
+                                time.sleep(0.05)
+                                break
+                        elif marker_b is not None:
+                            buf.extend(chunk)
+                            if marker_b in buf:
+                                matched = True
+                                time.sleep(0.05)
+                                break
+                            if len(buf) > rolling_window:
+                                del buf[:-rolling_window]
         except KeyboardInterrupt:
             pass
         return buf.decode("utf-8", errors="replace"), matched
@@ -160,7 +169,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
-        experimental_compact32=args.experimental_compact32,
         opt_label=args.opt_label,
     )
     if args.json:
@@ -201,7 +209,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
-        experimental_compact32=args.experimental_compact32,
         opt_label=args.opt_label,
     )
     print(f"Built {stats.bin_path} in {stats.total_ms:.0f} ms; flashing {args.port}...")
@@ -263,7 +270,6 @@ def main() -> int:
         p.add_argument("--flash-fn", action="append", default=[])
         p.add_argument("--noinline-fn", action="append", default=[])
         p.add_argument("--keep-ir", action="store_true")
-        p.add_argument("--experimental-compact32", action="store_true", help="Opt-in experimental i64->i32 loop narrowing (unsound on general IR)")
         p.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
         p.add_argument("--json", action="store_true")
 

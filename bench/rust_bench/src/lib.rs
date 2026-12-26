@@ -1085,22 +1085,22 @@ pub extern "C" fn esp_app_main() -> i32 {
         #[cfg(feature = "opt-safe")]
         let coeff: &[i32; 16] = black_box(&*fir_coeff);
         let n_out: usize = black_box(512usize);
-        black_box(fir_a.as_mut_ptr());
-        black_box(fir_b.as_mut_ptr());
+        let fir_a_s: &mut [i32] = black_box(&mut fir_a[..]);
+        let fir_b_s: &mut [i32] = black_box(&mut fir_b[..]);
         compiler_fence(Ordering::SeqCst);
         let t0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
         for iter in 0..10 {
             if (iter & 1) == 0 {
-                kernels::dsp_fir_q15_kernel(&mut fir_b[..n_out], &fir_a[..], coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_b_s[..n_out], fir_a_s, coeff);
             } else {
-                kernels::dsp_fir_q15_kernel(&mut fir_a[..n_out], &fir_b[..], coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_a_s[..n_out], fir_b_s, coeff);
             }
         }
         compiler_fence(Ordering::SeqCst);
         let t1 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
-        let fir_hash = workloads::hash_fir_output(&fir_a[..512]);
+        let fir_hash = workloads::hash_fir_output(&fir_a_s[..512]);
         esp_bench_report(
             b"dsp_fir_q15\0".as_ptr(),
             t1.wrapping_sub(t0),

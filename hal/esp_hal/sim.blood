@@ -28,6 +28,7 @@ pub struct SimState {
     pub gdma_out_int_raw: Vec<u32>
     pub gdma_out_int_ena: Vec<u32>
     pub gdma_polls_to_complete: u32
+    pub gdma_completion_flags: u32
     pub gdma_poll_counts: Vec<u32>
     pub gdma_active: Vec<bool>
     pub gdma_starts: u32
@@ -50,6 +51,8 @@ pub struct SimState {
     pub spi_loopback_enabled: bool
     pub spi_loopback_rx0: u32
     pub spi_transfers: u32
+    pub spi_stuck_update: bool
+    pub spi_stuck_usr: bool
 
     pub extra_regs: Map<u32, u32>
 }
@@ -75,6 +78,7 @@ pub fn SimState.new() -> SimState {
         gdma_out_int_raw: Vec.filled(3, 0u32),
         gdma_out_int_ena: Vec.filled(3, 0u32),
         gdma_polls_to_complete: 0,
+        gdma_completion_flags: esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW,
         gdma_poll_counts: Vec.filled(3, 0u32),
         gdma_active: Vec.filled(3, false),
         gdma_starts: 0,
@@ -96,6 +100,8 @@ pub fn SimState.new() -> SimState {
         spi_loopback_enabled: false,
         spi_loopback_rx0: 0,
         spi_transfers: 0,
+        spi_stuck_update: false,
+        spi_stuck_usr: false,
         extra_regs: Map.new(),
     }
 }
@@ -159,7 +165,7 @@ priv fn sim_read32(mut s: SimState, addr: u32) -> u32 {
         if s.gdma_active[ch] {
             if s.gdma_poll_counts[ch] >= s.gdma_polls_to_complete {
                 s.gdma_active[ch] = false
-                s.gdma_out_int_raw[ch] |= esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
+                s.gdma_out_int_raw[ch] |= s.gdma_completion_flags
             } else {
                 s.gdma_poll_counts[ch] += 1
             }
@@ -208,7 +214,7 @@ priv fn sim_write_gdma_link(mut s: SimState, ch: u64, val: u32) -> () {
         s.gdma_poll_counts[ch] = 0
         if s.gdma_polls_to_complete == 0 {
             s.gdma_active[ch] = false
-            s.gdma_out_int_raw[ch] |= esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
+            s.gdma_out_int_raw[ch] |= s.gdma_completion_flags
         } else {
             s.gdma_active[ch] = true
         }
@@ -337,15 +343,21 @@ priv fn sim_write32(mut s: SimState, addr: u32, val: u32) -> () {
 
     // GPSPI2 registers
     if addr == esp_hal.regs.gpspi2.CMD_REG {
-        // UPDATE self-clears; USR completes transaction and self-clears
+        let next_cmd: u32 = val
+        if (val & esp_hal.regs.gpspi2.UPDATE) != 0 && !s.spi_stuck_update {
+            next_cmd &= ~esp_hal.regs.gpspi2.UPDATE
+        }
         if (val & esp_hal.regs.gpspi2.USR) != 0 {
-            s.spi_transfers += 1
-            s.spi_dma_int_raw |= esp_hal.regs.gpspi2.TRANS_DONE_INT_RAW
-            if s.spi_loopback_enabled {
-                s.spi_w[0] = s.spi_loopback_rx0
+            if !s.spi_stuck_usr {
+                s.spi_transfers += 1
+                s.spi_dma_int_raw |= esp_hal.regs.gpspi2.TRANS_DONE_INT_RAW
+                if s.spi_loopback_enabled {
+                    s.spi_w[0] = s.spi_loopback_rx0
+                }
+                next_cmd &= ~esp_hal.regs.gpspi2.USR
             }
         }
-        s.spi_cmd = val & ~(esp_hal.regs.gpspi2.USR | esp_hal.regs.gpspi2.UPDATE)
+        s.spi_cmd = next_cmd
         return
     }
     if addr == esp_hal.regs.gpspi2.ADDR_REG {
@@ -418,9 +430,12 @@ pub shareable service SimControl {
     fn set_cycles(c: u32) -> ()
     fn total_delay_us() -> u64
     fn set_gdma_polls(polls: u32) -> ()
+    fn set_gdma_completion_flags(flags: u32) -> ()
     fn gdma_starts() -> u32
     fn gdma_cancels() -> u32
     fn set_spi_loopback_rx(word0: u32) -> ()
+    fn set_spi_stuck_update(stuck: bool) -> ()
+    fn set_spi_stuck_usr(stuck: bool) -> ()
     fn spi_transfers() -> u32
     fn fence_count() -> u32
     fn peek_reg(addr: u32) -> u32
@@ -529,6 +544,10 @@ pub layer SimBus: EspBus, SimControl {
         state.with_mutex { mut s => s.gdma_polls_to_complete = polls }
     }
 
+    fn set_gdma_completion_flags(flags: u32) -> () {
+        state.with_mutex { mut s => s.gdma_completion_flags = flags }
+    }
+
     fn gdma_starts() -> u32 {
         state.with_mutex { s => s.gdma_starts }
     }
@@ -542,6 +561,14 @@ pub layer SimBus: EspBus, SimControl {
             s.spi_loopback_enabled = true
             s.spi_loopback_rx0 = word0
         }
+    }
+
+    fn set_spi_stuck_update(stuck: bool) -> () {
+        state.with_mutex { mut s => s.spi_stuck_update = stuck }
+    }
+
+    fn set_spi_stuck_usr(stuck: bool) -> () {
+        state.with_mutex { mut s => s.spi_stuck_usr = stuck }
     }
 
     fn spi_transfers() -> u32 {

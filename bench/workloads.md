@@ -39,18 +39,24 @@ BENCH:fnv1a_4k:<cycles>:0x0bd35dc5
 === BENCH_DONE ===
 ```
 
-Defined `<lang>` / `<opt>` tags for C++20 and Rust builds:
-- `bench/cpp_bench/build/cpp_o3.bin` → `lang=cpp20 opt=O3`
-- `bench/cpp_bench/build/cpp_oz.bin` → `lang=cpp20 opt=Oz`
-- `bench/cpp_bench/build/cpp_o3_iram.bin` → `lang=cpp20 opt=O3_iram`
-- `bench/rust_bench/build/rust_o3.bin` → `lang=rust opt=O3`
-- `bench/rust_bench/build/rust_oz.bin` → `lang=rust opt=Oz`
+Defined `<lang>` / `<opt>` tags for all 11 benchmark variants:
+- `bench/blood_bench/build/blood_auto.bin` → `lang=blood opt=auto` (`-O3` Hot-IRAM / `-Oz` Cold-Flash)
+- `bench/blood_bench/build/blood_flash.bin` → `lang=blood opt=flash` (`-O3` Flash-only)
+- `bench/blood_bench/build/blood_oz.bin` → `lang=blood opt=Oz` (`-Oz` Flash-only)
+- `bench/rust_bench/build/rust_o3.bin` → `lang=rust opt=O3` (Safe Rust baseline, Flash)
+- `bench/rust_bench/build/rust_oz.bin` → `lang=rust opt=Oz` (Safe Rust baseline `-Oz`, Flash)
+- `bench/rust_bench/build/rust_opt_o3.bin` → `lang=rust opt=O3_opt` (Safe Rust bounds-elided, Flash, aligned loops)
+- `bench/rust_bench/build/rust_opt_iram.bin` → `lang=rust opt=O3_opt_iram` (Safe Rust bounds-elided, manual `.iram1.text`, aligned loops)
+- `bench/cpp_bench/build/cpp_o3.bin` → `lang=cpp20 opt=O3` (C++20 bitcode-LTO, Flash)
+- `bench/cpp_bench/build/cpp_oz.bin` → `lang=cpp20 opt=Oz` (C++20 bitcode-LTO `-Oz`, Flash)
+- `bench/cpp_bench/build/cpp_o3_iram.bin` → `lang=cpp20 opt=O3_iram` (C++20 bitcode-LTO, manual `.iram1.text`)
+- `bench/cpp_bench/build/cpp_o3_restrict_iram.bin` → `lang=cpp20 opt=O3_restrict_iram` (C++20 bitcode-LTO, `__restrict__`, manual `.iram1.text`, `-falign-loops=4`)
 
 ---
 
 ## 3. Fairness, Anti-DCE, and Anti-Constant-Folding Rules
 
-1. **Runtime SRAM buffers**: All input/output buffers and lookup tables (`buf_4k[4096]`, `crc_table[256]`, `telem_buf[2048]`, `fir_a[528]`, `fir_b[528]`, `fir_coeff[16]`, `sm_pkts[512]`, ~13.3 KB total) live in static `.dram0.bss` and are initialized deterministically at runtime **before** starting the cycle timer.
+1. **Runtime SRAM buffers**: All input/output buffers and lookup tables (`buf_4k[4096]`, `crc_table[256]`, `telem_buf[2048]`, `fir_a[528]`, `fir_b[528]`, `fir_coeff[16]`, `sm_pkts[512]`) are initialized deterministically in SRAM at runtime **before** starting the cycle timer. C++ and Rust place these arrays statically in `.dram0.bss` (~13.5 KB); Blood allocates each workload's working arrays on the HP SRAM stack (scoped per workload); all 11 binaries share the same linker-reserved `.dram0.heap` (8 KB) and `.dram0.arena` (8 KB) pools.
 2. **Opaque slice/pointer/seed barriers**: Before entering each timed region, buffer pointers/slices, lengths, and initial seeds are passed through a compiler optimization barrier (`black_box` / inline asm `"+r"` with `"memory"` clobber) so LLVM/LTO **cannot** constant-fold lookup tables, FIR coefficients, buffer contents, or specialize kernels to fixed global addresses.
 3. **`noinline` kernels & cross-iteration data dependency**: Every timed compute kernel is `noinline`, and every outer iteration feeds its output into the next iteration's input (or ping-pongs `fir_a`/`fir_b`), preventing loop hoisting or dead-store elimination.
 4. **Arithmetic semantics**:
@@ -161,9 +167,9 @@ Defined `<lang>` / `<opt>` tags for C++20 and Rust builds:
     ```
     *(Peak accumulator $|acc| \le 12000 \times 32768 = 393{,}216{,}000 \ll 2^{31}$: zero overflow.)*
 - **Kernel** (`noinline`):
-  - C++20: `void dsp_fir_q15_kernel(int32_t* out, const int32_t* inp, const int32_t* coeff, size_t n)` (idiomatic C++ without `__restrict__`; `coeff` passed opaquely from SRAM).
-  - Rust: `fn dsp_fir_q15_kernel(out: &mut [i32], inp: &[i32], coeff: &[i32])` (`noalias` via `&mut`).
-  - Blood: `fn dsp_fir_q15_kernel(mut out: [i32], inp: [i32], coeff: [i32])` (`noalias` via `mut`).
+  - C++20: `void dsp_fir_q15_kernel(int32_t* out, const int32_t* inp, const int32_t* coeff, size_t n)` for `cpp_o3`/`cpp_oz`/`cpp_o3_iram`, and with `__restrict__` on all three pointers for `cpp_o3_restrict_iram`.
+  - Rust: `fn dsp_fir_q15_kernel(out: &mut [i32], inp: &[i32], coeff: &[i32])` for baseline (`rust_o3`/`rust_oz`), and fixed-array `coeff: &[i32; 16]` + `inp.windows(16)` for bounds-elided `opt-safe` (`rust_opt_o3`/`rust_opt_iram`).
+  - Blood: `fn dsp_fir_q15_kernel(mut out: [i32], inp: [i32], coeff: [i32], n: u32)` (`noalias` via `mut`, entry `requires` bounds proof, `u32` loop induction).
   ```text
   for i in 0..n:   // n = 512
       acc: i32 = 0
@@ -261,22 +267,6 @@ Defined `<lang>` / `<opt>` tags for C++20 and Rust builds:
 
 ---
 
-## 5. Build Artifacts & Verified Section Sizes
+## 5. Build Artifacts & Verified Measurements
 
-All 5 C++20 and Rust ESP32-C6 flash images were compiled cleanly, verified with `esptool --chip esp32c6 image-info` (valid header, checksum, SHA-256, `esp_app_desc_t` at `0x42000020`, entry `0x40800080`), and audited with `llvm-size -A` and `llvm-objdump -d`:
-
-| Variant | Flash `.bin` Path | `.flash.text` | `.iram1.text` | `.flash.rodata` | `.dram0.bss` | State Machine Code |
-|---|---|---:|---:|---:|---:|---:|
-| C++20 `-O3 -flto` (Flash) | `bench/cpp_bench/build/cpp_o3.bin` | 10,508 B | 708 B | 1,456 B | 13,504 B | 5,692 B (5.56 KB) |
-| C++20 `-Oz -flto` (Flash) | `bench/cpp_bench/build/cpp_oz.bin` | 6,280 B | 612 B | 688 B | 13,504 B | — |
-| C++20 `-O3 -flto -DIRAM_HOT` | `bench/cpp_bench/build/cpp_o3_iram.bin` | 4,340 B | 7,356 B | 1,456 B | 13,504 B | 5,692 B (in IRAM) |
-| Rust `opt-level=3` (Flash) | `bench/rust_bench/build/rust_o3.bin` | 11,520 B | 1,824 B | 1,632 B | 13,536 B | 5,850 B (5.71 KB) |
-| Rust `opt-level="z"` (Flash) | `bench/rust_bench/build/rust_oz.bin` | 7,896 B | 708 B | 688 B | 13,504 B | 3,992 B (3.90 KB) |
-
-### Safe Rust Bounds-Check Audit (`llvm-objdump -d`)
-- `crc32_compute`: **1** `panic_bounds_check` inside inner byte loop (`table[idx]` on `&[u32]`), 52 B vs C++ 36 B.
-- `telemetry_parse_frames`: **19** `panic_bounds_check` calls (`rust_o3`) / **20** (`rust_oz`), 1,082 B vs C++ 574 B.
-- `dsp_fir_q15_kernel`: **2** `panic_bounds_check` calls (`inp[i+k]` & `coeff[k]`), 362 B vs C++ 282 B.
-- `run_sm_pass`: **4** `panic_bounds_check` calls (`rust_o3`) / **1** (`rust_oz`), 266 B vs C++ 116 B.
-- `fnv1a_compute`: **0** `panic_bounds_check` calls (`for &b in data`), 36 B vs C++ 32 B.
-- `mmio_gpio_burst_kernel`: **0** `panic_bounds_check` calls — identical 26-byte (12-instruction) RV32IMAC loop in both Rust and C++20.
+All 11 Blood, Safe Rust, and C++20 ESP32-C6 flash images are built via `bench/{blood,rust,cpp}_bench/build.sh` and measured on physical ESP32-C6 silicon via `bench/run_benchmarks.py`. Exact section sizes, kernel bounds-check counts, ELF SHA-256 hashes, and hardware cycle medians are auto-generated directly from [`results/raw/esp32c6_bench_results.json`](../results/raw/esp32c6_bench_results.json) into [`results/esp32c6-hardware-report.md`](../results/esp32c6-hardware-report.md).

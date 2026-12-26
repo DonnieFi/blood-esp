@@ -1,5 +1,12 @@
 namespace esp_hal.spi
 
+/// SPI controller synchronization or transaction failure.
+@derive(Copy, Eq)
+pub enum SpiError {
+    SyncTimeout
+    TransferTimeout
+}
+
 /// SPI clock polarity / phase mode.
 @derive(Copy, Eq)
 pub enum Mode {
@@ -28,21 +35,50 @@ priv fn pack_clock_reg(cfg: Config) -> u32 {
         | (cnt_l << esp_hal.regs.gpspi2.CLKCNT_L_S)
 }
 
-priv fn sync_update() -> () needs { esp_hal.EspBus } {
+priv fn sync_update() -> () needs { esp_hal.EspBus } fails { SpiError } {
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.UPDATE)
-    loop (spins: u32 = 0) {
-        if (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.UPDATE) == 0 || spins >= 100_000 {
-            break
+    let ok = loop (spins: u32 = 0) {
+        if (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.UPDATE) == 0 {
+            break true
+        }
+        if spins >= 100_000 {
+            break false
         }
         continue(spins + 1)
     }
+    if !ok {
+        fail .SyncTimeout {}
+    }
+}
+
+priv fn wait_usr_done() -> () needs { esp_hal.EspBus } fails { SpiError } {
+    let ok = loop (spins: u32 = 0) {
+        if (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.USR) == 0 {
+            break true
+        }
+        if spins >= 1_000_000 {
+            break false
+        }
+        continue(spins + 1)
+    }
+    if !ok {
+        fail .TransferTimeout {}
+    }
+}
+
+/// Restore full-duplex polled controller state (clear DMA_TX_ENA and re-enable
+/// DOUTDIN | USR_MOSI | USR_MISO) while preserving the configured CK_OUT_EDGE bit.
+priv fn restore_polled_mode() -> () needs { esp_hal.EspBus } {
+    esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, 0)
+    let full_duplex = esp_hal.regs.gpspi2.DOUTDIN | esp_hal.regs.gpspi2.USR_MOSI | esp_hal.regs.gpspi2.USR_MISO
+    esp_hal.mmio.set_bits(esp_hal.regs.gpspi2.USER_REG, full_duplex)
 }
 
 /// Initialize ESP32-C6 GPSPI2 (`0x6008_1000`) in bare-metal master mode.
 ///
 /// Note: configures controller clock/mode/FIFO registers only; callers must separately
 /// route GPIO matrix/IO_MUX pads (SCK, MOSI, MISO, CS) for their target board wiring.
-pub fn init_master(cfg: Config) -> () needs { esp_hal.EspBus } {
+pub fn init_master(cfg: Config) -> () needs { esp_hal.EspBus } fails { SpiError } {
     // Enable GPSPI2 peripheral clock and active master clock
     let clk_gate = esp_hal.regs.gpspi2.CLK_EN | esp_hal.regs.gpspi2.MST_CLK_ACTIVE | esp_hal.regs.gpspi2.MST_CLK_SEL
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CLK_GATE_REG, clk_gate)
@@ -72,60 +108,64 @@ pub fn init_master(cfg: Config) -> () needs { esp_hal.EspBus } {
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_CONF_REG, 0)
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.DMA_INT_CLR_REG, 0xFFFF_FFFF)
 
-    // Synchronize config registers into the SPI clock domain and wait for UPDATE to clear
-    sync_update()
+    // Synchronize config registers into the SPI clock domain and fail if UPDATE times out
+    sync_update()?
 }
 
 /// Perform a blocking full-duplex polled transfer of `bit_len` bits (1..=32) via `SPI_W0_REG`.
+/// Restores polled full-duplex state cleanly if a prior DMA TX transaction ran.
 pub fn transfer_word(tx_word: u32, bit_len: u32) -> u32
     needs { esp_hal.EspBus }
+    fails { SpiError }
     requires bit_len >= 1 && bit_len <= 32
 {
+    restore_polled_mode()
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MS_DLEN_REG, bit_len - 1)
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.W0_REG, tx_word)
-    sync_update()
+    sync_update()?
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
-    while (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.USR) != 0 {
-        ()
-    }
+    wait_usr_done()?
     esp_hal.EspBus.read32(esp_hal.regs.gpspi2.W0_REG)
 }
 
 /// Perform a blocking full-duplex single-byte SPI transfer.
 @inline
-pub fn transfer_byte(tx: u8) -> u8 needs { esp_hal.EspBus } {
-    (transfer_word(tx.to_u32(), 8) & 0xFF).to_u8()
+pub fn transfer_byte(tx: u8) -> u8 needs { esp_hal.EspBus } fails { SpiError } {
+    (transfer_word(tx.to_u32(), 8)? & 0xFF).to_u8()
 }
 
 /// Transmit up to 16 32-bit words (64 bytes) using the GPSPI2 hardware buffer `W0..W15`.
 pub fn write_words(words: [u32]) -> ()
     needs { esp_hal.EspBus }
+    fails { SpiError }
     requires words.len() >= 1 && words.len() <= 16
 {
+    restore_polled_mode()
     for i in 0..words.len() {
         let reg = esp_hal.regs.gpspi2.W0_REG + (i.to_u32() * 4)
         esp_hal.EspBus.write32(reg, words[i])
     }
     let total_bits = words.len().to_u32() * 32
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.MS_DLEN_REG, total_bits - 1)
-    sync_update()
+    sync_update()?
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
-    while (esp_hal.EspBus.read32(esp_hal.regs.gpspi2.CMD_REG) & esp_hal.regs.gpspi2.USR) != 0 {
-        ()
-    }
+    wait_usr_done()?
 }
 
 /// Start a GPSPI2 DMA TX transfer backed by a Blood `linear DmaTransfer`.
 ///
-/// Preserves the configured `CK_OUT_EDGE` bit in `USER_REG`. The returned `DmaTransfer`
-/// cannot be dropped — callers must pass it to `esp_hal.dma.wait_complete(move tx)`
-/// or `esp_hal.dma.cancel(move tx)`.
+/// Preserves the configured `CK_OUT_EDGE` bit in `USER_REG` and synchronizes
+/// controller registers (`CMD.UPDATE`) BEFORE arming GDMA so a sync timeout never
+/// leaves a dangling DMA channel running. The returned `DmaTransfer` cannot be
+/// dropped — callers must pass it to `esp_hal.dma.wait_complete(move tx)` or
+/// `esp_hal.dma.cancel(move tx)`.
 pub fn start_dma_tx(
     channel: esp_hal.dma.Channel,
     desc_addr: u32,
     byte_len: u32,
 ) -> esp_hal.dma.DmaTransfer
     needs { esp_hal.EspBus }
+    fails { SpiError }
     requires byte_len >= 1 && byte_len <= 4092
 {
     // Reset TX AFIFO and enable SPI DMA TX
@@ -137,9 +177,20 @@ pub fn start_dma_tx(
     let clear_mask = esp_hal.regs.gpspi2.DOUTDIN | esp_hal.regs.gpspi2.USR_MISO
     esp_hal.mmio.modify(esp_hal.regs.gpspi2.USER_REG, clear_mask, esp_hal.regs.gpspi2.USR_MOSI)
 
-    // Start GDMA channel targeting PERIPH_SPI2 before kicking SPI_USR
+    // Synchronize SPI config before starting GDMA; restore polled mode on failure
+    try { sync_update()? } catch {
+        SpiError.SyncTimeout {} => {
+            restore_polled_mode()
+            fail .SyncTimeout {}
+        }
+        SpiError.TransferTimeout {} => {
+            restore_polled_mode()
+            fail .TransferTimeout {}
+        }
+    }
+
+    // Start GDMA channel targeting PERIPH_SPI2, then kick SPI_USR
     let tx = esp_hal.dma.start_spi_tx(channel, desc_addr, byte_len)
-    sync_update()
     esp_hal.EspBus.write32(esp_hal.regs.gpspi2.CMD_REG, esp_hal.regs.gpspi2.USR)
     tx
 }

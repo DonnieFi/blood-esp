@@ -41,6 +41,47 @@ RV32_TRIPLE = 'target triple = "riscv32-unknown-none-elf"'
 RV32_CPU = "generic-rv32"
 RV32_FEATURES = "+32bit,+a,+c,+i,+m,+relax,+zaamo,+zalrsc,+zca,+zicsr,+zifencei,+zmmul"
 
+WIFI_STACK_MIN_KB = 16
+WIFI_STACK_MAX_KB = 256
+
+WIFI_ROM_SCRIPTS = [
+    "esp32c6.rom.ld",
+    "esp32c6.rom.api.ld",
+    "esp32c6.rom.coexist.ld",
+    "esp32c6.rom.net80211.ld",
+    "esp32c6.rom.pp.ld",
+    "esp32c6.rom.phy.ld",
+    "esp32c6.rom.heap.ld",
+    "esp32c6.rom.rvfp.ld",
+    "esp32c6.rom.spiflash.ld",
+    "esp32c6.rom.version.ld",
+    "additional.ld",
+]
+
+WIFI_BLOBS = [
+    "libcoexist.a",
+    "libcore.a",
+    "libespnow.a",
+    "libmesh.a",
+    "libnet80211.a",
+    "libphy.a",
+    "libpp.a",
+    "libsmartconfig.a",
+    "libwapi.a",
+    "libwpa_supplicant.a",
+    "libprintf.a",
+    "libregulatory.a",
+]
+
+HOT_LEAF_INTRINSICS = (
+    "esp_mmio_read32", "esp_mmio_write32",
+    "esp_mmio_read16", "esp_mmio_write16",
+    "esp_mmio_read8", "esp_mmio_write8",
+    "esp_read_cycles", "esp_reset_cycles",
+    "esp_fence", "esp_fence_i",
+    "esp_black_box_u32", "esp_black_box_u64", "esp_compiler_barrier",
+)
+
 FUNC_NAME_RE = re.compile(r"@(?:\"([^\"]+)\"|([A-Za-z0-9_$.\-]+))\(")
 LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):")
 BRANCH_LABEL_RE = re.compile(r"label\s+%([A-Za-z0-9_$.]+)")
@@ -436,6 +477,199 @@ def build_lld_cmd(
     cmd.extend(str(p) for p in inputs)
     cmd.extend(["-o", str(out_elf)])
     return cmd
+
+
+def c_escape_bytes(s: str) -> str:
+    """
+    Escape a Python string into a safe C double-quoted string literal payload (UTF-8 bytes).
+    Uses fixed 3-digit octal escapes for non-printable/non-ASCII bytes so following hex digits
+    (e.g. `über`, `caféa`) can never be misparsed as part of an overlong `\\x...` escape.
+    """
+    out: list[str] = []
+    for b in s.encode("utf-8"):
+        if b == 0x22:
+            out.append('\\"')
+        elif b == 0x5C:
+            out.append("\\\\")
+        elif 0x20 <= b <= 0x7E:
+            out.append(chr(b))
+        else:
+            out.append(f"\\{b:03o}")
+    return "".join(out)
+
+
+def validate_wifi_stack_kb(wifi_stack_kb: int) -> int:
+    """Validate Wi-Fi main stack size in KiB (`16 <= wifi_stack_kb <= 256`)."""
+    if isinstance(wifi_stack_kb, bool) or not isinstance(wifi_stack_kb, int):
+        raise ValueError(
+            f"Invalid --wifi-stack-kb={wifi_stack_kb!r}: must be an integer between "
+            f"{WIFI_STACK_MIN_KB} and {WIFI_STACK_MAX_KB} KiB"
+        )
+    if not (WIFI_STACK_MIN_KB <= wifi_stack_kb <= WIFI_STACK_MAX_KB):
+        raise ValueError(
+            f"Invalid --wifi-stack-kb={wifi_stack_kb}: must be between "
+            f"{WIFI_STACK_MIN_KB} and {WIFI_STACK_MAX_KB} KiB"
+        )
+    return wifi_stack_kb
+
+
+def resolve_wifi_blobs_dir(repo_root: Path, blobs_dir: Path | None) -> Path:
+    """
+    Locate and validate the directory containing all 12 Espressif ESP32-C6 Wi-Fi RF `.a` blobs.
+    Checks: explicit `blobs_dir` -> `BLOOD_ESP_WIFI_BLOBS` env var -> `repo_root / "compiler" / "wifi_rt" / "blobs"`.
+    """
+    if blobs_dir is not None:
+        candidate = Path(blobs_dir)
+    else:
+        env_dir = os.environ.get("BLOOD_ESP_WIFI_BLOBS", "").strip()
+        if env_dir:
+            candidate = Path(env_dir)
+        else:
+            candidate = repo_root / "compiler" / "wifi_rt" / "blobs"
+
+    missing = [b for b in WIFI_BLOBS if not (candidate / b).is_file()]
+    if not candidate.is_dir() or missing:
+        missing_str = ", ".join(missing) if missing else "(directory does not exist)"
+        raise FileNotFoundError(
+            f"Missing ESP32-C6 Wi-Fi RF blob(s) in {candidate}: {missing_str}.\n"
+            f"Fetch the Espressif Wi-Fi blobs first by running:\n"
+            f"  python3 compiler/wifi_rt/fetch_blobs.py\n"
+            f"Or pass --blobs-dir / set BLOOD_ESP_WIFI_BLOBS to a directory containing all {len(WIFI_BLOBS)} .a files."
+        )
+    return candidate.resolve()
+
+
+def build_wifi_lld_cmd(
+    lld_bin: str,
+    linker_script: Path,
+    rom_scripts: list[Path],
+    start_obj: Path,
+    group_inputs: list[Path],
+    out_elf: Path,
+    wifi_stack_kb: int = 64,
+) -> list[str]:
+    validate_wifi_stack_kb(wifi_stack_kb)
+    cmd = [lld_bin]
+    if not Path(lld_bin).name.startswith("ld.lld"):
+        cmd.extend(["-flavor", "gnu"])
+    cmd.extend([
+        "--gc-sections",
+        f"--defsym=_wifi_main_stack_size={wifi_stack_kb * 1024}",
+        "-T",
+        str(linker_script),
+    ])
+    for rom_ld in rom_scripts:
+        cmd.extend(["-T", str(rom_ld)])
+    cmd.append(str(start_obj))
+    cmd.append("--start-group")
+    cmd.extend(str(p) for p in group_inputs)
+    cmd.append("--end-group")
+    cmd.extend(["-o", str(out_elf)])
+    return cmd
+
+
+_POST_FN_ATTRS_RE = re.compile(r"\b(?:section|comdat|align|gc|prefix|prologue|personality)\b|!")
+_FN_ATTR_TOKEN_RE = re.compile(r'"[^"]*"(?:="[^"]*")?|\S+')
+
+
+def promote_alwaysinline_functions(ir_text: str, alwaysinline_patterns: list[str]) -> str:
+    """
+    Opt-in post-pass on retargeted user IR shards: promotes matching `@blood$...`
+    function definitions from `noinline` to `alwaysinline` (literal substring matching
+    against the function name ONLY, immune to regex metacharacters and parameter names).
+    """
+    pats = [p for p in alwaysinline_patterns if p]
+    if not pats:
+        return ir_text
+
+    out_lines: list[str] = []
+    for line in ir_text.splitlines():
+        hdr = split_define_header(line)
+        if hdr is None:
+            out_lines.append(line)
+            continue
+        header_prefix, header_attrs = hdr
+        fname = extract_func_name(header_prefix)
+        if not fname.startswith("blood$") or not any(pat in fname for pat in pats):
+            out_lines.append(line)
+            continue
+
+        pm = _POST_FN_ATTRS_RE.search(header_attrs)
+        if pm:
+            fn_attrs_zone = header_attrs[: pm.start()]
+            post_zone = header_attrs[pm.start() :].strip()
+        else:
+            fn_attrs_zone = header_attrs
+            post_zone = ""
+
+        tokens = _FN_ATTR_TOKEN_RE.findall(fn_attrs_zone)
+        # Preserve LLVM verifier invariant: `optnone` requires `noinline` and forbids `alwaysinline`.
+        if "optnone" in tokens:
+            out_lines.append(line)
+            continue
+
+        grp_tokens = [t for t in tokens if re.fullmatch(r"#\d+", t)]
+        other_tokens = [
+            t
+            for t in tokens
+            if not re.fullmatch(r"#\d+", t) and t not in ("noinline", "inlinehint", "alwaysinline")
+        ]
+        other_tokens.append("alwaysinline")
+
+        tail: list[str] = []
+        if other_tokens:
+            tail.append(" ".join(other_tokens))
+        if grp_tokens:
+            tail.append(" ".join(grp_tokens))
+        if post_zone:
+            tail.append(post_zone)
+
+        tail_s = (" " + " ".join(tail) + " ") if tail else " "
+        out_lines.append(f"{header_prefix}{tail_s}{{")
+
+    suffix = "\n" if ir_text.endswith("\n") else ""
+    return "\n".join(out_lines) + suffix
+
+
+def _write_wifi_creds_header(work_dir: Path, sta_ssid: str, sta_pass: str) -> Path:
+    """
+    Create a `0600`-permission temporary `wifi_creds.h` inside `work_dir` defining
+    `BLOOD_WIFI_STA_*` macros (never logs credentials).
+    """
+    esc_ssid = c_escape_bytes(sta_ssid)
+    esc_pass = c_escape_bytes(sta_pass)
+    creds_content = (
+        "#define BLOOD_WIFI_STA_MODE 1\n"
+        f'#define BLOOD_WIFI_STA_SSID "{esc_ssid}"\n'
+        f'#define BLOOD_WIFI_STA_PASS "{esc_pass}"\n'
+    )
+    creds_h = work_dir / "wifi_creds.h"
+    fd = os.open(str(creds_h), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        creds_h.unlink(missing_ok=True)
+        raise
+    try:
+        with fh:
+            fh.write(creds_content)
+    except BaseException:
+        creds_h.unlink(missing_ok=True)
+        raise
+    return creds_h
+
+
+def _mark_hot_leaf_intrinsics_alwaysinline(ll_text: str) -> str:
+    """Mark hot leaf hardware intrinsics `alwaysinline` so MMIO/cycle calls collapse to 1 RV32 instruction."""
+    for leaf_sym in HOT_LEAF_INTRINSICS:
+        ll_text = re.sub(
+            rf"(define\s+dso_local\s+[^\n]*@{leaf_sym}\([^)]*\)[^\n]*?)(#\d+)",
+            r"\1alwaysinline \2",
+            ll_text,
+        )
+    return ll_text
 
 
 def run_cmd(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None) -> str:
@@ -1071,17 +1305,36 @@ def build_blood_esp32c6(
     noinline_patterns: list[str] | None = None,
     keep_ir: bool = False,
     opt_label: str | None = None,
+    wifi: bool = False,
+    wifi_stack_kb: int = 64,
+    ap_ssid: str | None = None,
+    sta_ssid: str | None = None,
+    sta_pass_file: Path | None = None,
+    blobs_dir: Path | None = None,
+    alwaysinline_patterns: list[str] | None = None,
+    app_name: str | None = None,
 ) -> BuildStats:
     if not SAFE_NAME_RE.match(name) or ".." in name:
         raise ValueError(f"Unsafe artifact --name `{name}`: use only [A-Za-z0-9_.-] without `..`")
+    validate_wifi_stack_kb(wifi_stack_kb)
+    if sta_pass_file is not None and not sta_ssid:
+        raise ValueError("--sta-pass-file requires --sta-ssid")
 
     t_total_start = time.perf_counter()
     iram_patterns = iram_patterns or []
     flash_patterns = flash_patterns or []
     noinline_patterns = noinline_patterns or []
+    alwaysinline_patterns = alwaysinline_patterns or []
 
     repo_root = Path(__file__).resolve().parents[2]
     rt_dir = repo_root / "compiler" / "rt"
+    wifi_rt_dir = repo_root / "compiler" / "wifi_rt"
+    resolved_blobs_dir: Path | None = None
+    if wifi:
+        resolved_blobs_dir = resolve_wifi_blobs_dir(repo_root, blobs_dir)
+        if sta_pass_file is not None and not Path(sta_pass_file).is_file():
+            raise FileNotFoundError(f"Wi-Fi STA passphrase file not found: {sta_pass_file}")
+
     blood_bin = find_blood_bin()
     rust_lld = find_rust_lld()
     esptool_bin = find_esptool()
@@ -1089,279 +1342,369 @@ def build_blood_esp32c6(
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix=f".work_{name}_", dir=out_dir))
 
-    ir_dir = work_dir / "blood_ir"
+    try:
+        ir_dir = work_dir / "blood_ir"
 
-    # Stage 1: Blood frontend + BIR static proof elision -> LLVM IR shards
-    t0 = time.perf_counter()
-    env = os.environ.copy()
-    env["PATH"] = f"{Path(blood_bin).parent}:{env.get('PATH', '')}"
-    run_cmd(
-        [
-            blood_bin,
-            "build",
-            entry,
-            "--release",
-            "--emit",
-            "ir",
-            "--target",
-            "wasm32-unknown-unknown",
-            "-o",
-            str(ir_dir),
-        ],
-        cwd=str(pkg_dir),
-        env=env,
-    )
-    t_blood_ir = (time.perf_counter() - t0) * 1000.0
-
-    # Stage 2: Retarget Blood shards to RV32IMAC + Hot-IRAM/Cold-Flash section placement
-    t1 = time.perf_counter()
-    rv32_ir_dir = work_dir / "rv32_ir"
-    rv32_ir_dir.mkdir()
-
-    hot_funcs: list[str] = []
-    cold_funcs: list[str] = []
-    user_bounds_traps = 0
-    user_overflow_traps = 0
-    force_all_minsize = opt_level in ("Os", "Oz")
-
-    link_inputs: list[str] = []
-
-    # Compile ESP32-C6 intrinsics & minimal Blood embedded runtime to LLVM IR FIRST
-    # so we extract Clang's exact RV32 target-features string for 100% LTO inline compatibility!
-    clang_rv32_ir = [
-        "clang",
-        "--target=riscv32-unknown-none-elf",
-        "-march=rv32imac_zicsr_zifencei",
-        "-mabi=ilp32",
-        f"-{opt_level}",
-        "-ffreestanding",
-        "-nostdlib",
-        "-fno-builtin",
-        "-fomit-frame-pointer",
-        "-emit-llvm",
-        "-S",
-        f"-I{rt_dir}",
-    ]
-    if opt_label:
-        clang_rv32_ir.append(f'-DBENCH_OPT_LABEL="{opt_label}"')
-    esp_intr_ll = rv32_ir_dir / "esp_intrinsics.ll"
-    blood_rt_ll = rv32_ir_dir / "blood_rt_embedded.ll"
-    run_cmd(clang_rv32_ir + [str(rt_dir / "esp_intrinsics.c"), "-o", str(esp_intr_ll)])
-    run_cmd(clang_rv32_ir + [str(rt_dir / "blood_rt_embedded.c"), "-o", str(blood_rt_ll)])
-    clang_features = extract_clang_target_features(esp_intr_ll.read_text())
-
-    # Mark hot leaf hardware intrinsics `alwaysinline` in esp_intrinsics.ll so
-    # Blood's MMIO read/write and cycle reads ALWAYS collapse to 1 RV32 instruction!
-    intr_text = esp_intr_ll.read_text()
-    for leaf_sym in (
-        "esp_mmio_read32", "esp_mmio_write32",
-        "esp_mmio_read16", "esp_mmio_write16",
-        "esp_mmio_read8", "esp_mmio_write8",
-        "esp_read_cycles", "esp_reset_cycles",
-        "esp_fence", "esp_fence_i",
-        "esp_black_box_u32", "esp_black_box_u64", "esp_compiler_barrier",
-    ):
-        intr_text = re.sub(
-            rf"(define\s+dso_local\s+[^\n]*@{leaf_sym}\([^)]*\)[^\n]*?)(#\d+)",
-            r"\1alwaysinline \2",
-            intr_text,
+        # Stage 1: Blood frontend + BIR static proof elision -> LLVM IR shards
+        t0 = time.perf_counter()
+        env = os.environ.copy()
+        env["PATH"] = f"{Path(blood_bin).parent}:{env.get('PATH', '')}"
+        run_cmd(
+            [
+                blood_bin,
+                "build",
+                entry,
+                "--release",
+                "--emit",
+                "ir",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-o",
+                str(ir_dir),
+            ],
+            cwd=str(pkg_dir),
+            env=env,
         )
-    esp_intr_ll.write_text(intr_text)
+        t_blood_ir = (time.perf_counter() - t0) * 1000.0
 
-    all_ll_files = sorted(ir_dir.glob("*.ll"))
-    shard_entries: list[tuple[Path, str, bool]] = []
-    for ll_file in all_ll_files:
-        fname = ll_file.name
-        if fname.endswith("-rt.ll"):
-            continue
-        is_user = (
-            ("shard_" in fname)
-            and ("shard_std_" not in fname)
-            and ("const_shard" not in fname)
-            and ("glue_shard" not in fname)
-        )
-        shard_entries.append((ll_file, ll_file.read_text(), is_user))
+        # Stage 2: Retarget Blood shards to RV32IMAC + Hot-IRAM/Cold-Flash section placement
+        t1 = time.perf_counter()
+        rv32_ir_dir = work_dir / "rv32_ir"
+        rv32_ir_dir.mkdir()
 
-    cross_shard_hot = compute_cross_shard_hot_set(
-        [text for ll_f, text, is_u in shard_entries if is_u and not ll_f.name.endswith("-entry.ll")],
-        tiering=tiering,
-        iram_patterns=iram_patterns,
-        flash_patterns=flash_patterns,
-        noinline_patterns=noinline_patterns,
-    )
+        hot_funcs: list[str] = []
+        cold_funcs: list[str] = []
+        user_bounds_traps = 0
+        user_overflow_traps = 0
+        force_all_minsize = opt_level in ("Os", "Oz")
 
-    for ll_file, text, is_user in shard_entries:
-        fname = ll_file.name
-        if fname.endswith("-entry.ll"):
-            _, wrapper_ll = extract_entry_symbol_and_data(text, entry=entry)
-            out_ll = rv32_ir_dir / fname
-            out_ll.write_text(wrapper_ll)
-            link_inputs.append(str(out_ll))
-            continue
+        link_inputs: list[str] = []
+        rt_link_inputs: list[str] = []
 
-        new_text, btraps, otraps = retarget_blood_shard(
-            text,
-            is_user_shard=is_user,
+        if wifi:
+            clang_wifi_base = [
+                "clang",
+                "--target=riscv32-unknown-none-elf",
+                "-march=rv32imac_zicsr_zifencei",
+                "-mabi=ilp32",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-builtin",
+                "-fomit-frame-pointer",
+                f"-I{wifi_rt_dir}",
+            ]
+            blood_rt_extra: list[str] = []
+            if opt_label:
+                blood_rt_extra.append(f'-DBENCH_OPT_LABEL="{c_escape_bytes(opt_label)}"')
+            if app_name:
+                blood_rt_extra.append(f'-DBLOOD_ESP_APP_NAME="{c_escape_bytes(app_name)}"')
+            if ap_ssid:
+                blood_rt_extra.append(f'-DBLOOD_WIFI_AP_SSID="{c_escape_bytes(ap_ssid)}"')
+
+            creds_h: Path | None = None
+            if sta_ssid:
+                sta_pass = ""
+                if sta_pass_file is not None:
+                    sta_pass = Path(sta_pass_file).read_text(encoding="utf-8").rstrip("\r\n")
+                creds_h = _write_wifi_creds_header(work_dir, sta_ssid, sta_pass)
+                blood_rt_extra.extend(["-include", str(creds_h)])
+
+            blood_rt_ll = rv32_ir_dir / "blood_rt_wifi.ll"
+            try:
+                run_cmd(
+                    clang_wifi_base
+                    + blood_rt_extra
+                    + [
+                        f"-{opt_level}",
+                        "-emit-llvm",
+                        "-S",
+                        str(wifi_rt_dir / "blood_rt_wifi.c"),
+                        "-o",
+                        str(blood_rt_ll),
+                    ]
+                )
+            finally:
+                if creds_h is not None:
+                    creds_h.unlink(missing_ok=True)
+
+            rt_text = blood_rt_ll.read_text()
+            clang_features = extract_clang_target_features(rt_text)
+            blood_rt_ll.write_text(_mark_hot_leaf_intrinsics_alwaysinline(rt_text))
+            rt_link_inputs.append(str(blood_rt_ll))
+        else:
+            # Compile ESP32-C6 intrinsics & minimal Blood embedded runtime to LLVM IR FIRST
+            # so we extract Clang's exact RV32 target-features string for 100% LTO inline compatibility!
+            clang_rv32_ir = [
+                "clang",
+                "--target=riscv32-unknown-none-elf",
+                "-march=rv32imac_zicsr_zifencei",
+                "-mabi=ilp32",
+                f"-{opt_level}",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-builtin",
+                "-fomit-frame-pointer",
+                "-emit-llvm",
+                "-S",
+                f"-I{rt_dir}",
+            ]
+            if opt_label:
+                clang_rv32_ir.append(f'-DBENCH_OPT_LABEL="{opt_label}"')
+            if app_name:
+                clang_rv32_ir.append(f'-DBLOOD_ESP_APP_NAME="{c_escape_bytes(app_name)}"')
+            esp_intr_ll = rv32_ir_dir / "esp_intrinsics.ll"
+            blood_rt_ll = rv32_ir_dir / "blood_rt_embedded.ll"
+            run_cmd(clang_rv32_ir + [str(rt_dir / "esp_intrinsics.c"), "-o", str(esp_intr_ll)])
+            run_cmd(clang_rv32_ir + [str(rt_dir / "blood_rt_embedded.c"), "-o", str(blood_rt_ll)])
+            intr_text = esp_intr_ll.read_text()
+            clang_features = extract_clang_target_features(intr_text)
+
+            # Mark hot leaf hardware intrinsics `alwaysinline` in esp_intrinsics.ll so
+            # Blood's MMIO read/write and cycle reads ALWAYS collapse to 1 RV32 instruction!
+            esp_intr_ll.write_text(_mark_hot_leaf_intrinsics_alwaysinline(intr_text))
+            rt_link_inputs.extend([str(esp_intr_ll), str(blood_rt_ll)])
+
+        all_ll_files = sorted(ir_dir.glob("*.ll"))
+        shard_entries: list[tuple[Path, str, bool]] = []
+        for ll_file in all_ll_files:
+            fname = ll_file.name
+            if fname.endswith("-rt.ll"):
+                continue
+            is_user = (
+                ("shard_" in fname)
+                and ("shard_std_" not in fname)
+                and ("const_shard" not in fname)
+                and ("glue_shard" not in fname)
+            )
+            shard_entries.append((ll_file, ll_file.read_text(), is_user))
+
+        cross_shard_hot = compute_cross_shard_hot_set(
+            [text for ll_f, text, is_u in shard_entries if is_u and not ll_f.name.endswith("-entry.ll")],
             tiering=tiering,
             iram_patterns=iram_patterns,
             flash_patterns=flash_patterns,
             noinline_patterns=noinline_patterns,
-            hot_funcs=hot_funcs,
-            cold_funcs=cold_funcs,
-            target_features=clang_features,
-            force_all_minsize=force_all_minsize,
-            cross_shard_hot=cross_shard_hot,
         )
-        if is_user:
-            user_bounds_traps += btraps
-            user_overflow_traps += otraps
-        out_ll = rv32_ir_dir / fname
-        out_ll.write_text(new_text)
-        link_inputs.append(str(out_ll))
 
-    link_inputs.extend([str(esp_intr_ll), str(blood_rt_ll)])
+        for ll_file, text, is_user in shard_entries:
+            fname = ll_file.name
+            if fname.endswith("-entry.ll"):
+                _, wrapper_ll = extract_entry_symbol_and_data(text, entry=entry)
+                out_ll = rv32_ir_dir / fname
+                out_ll.write_text(wrapper_ll)
+                link_inputs.append(str(out_ll))
+                continue
 
-    t_retarget = (time.perf_counter() - t1) * 1000.0
+            new_text, btraps, otraps = retarget_blood_shard(
+                text,
+                is_user_shard=is_user,
+                tiering=tiering,
+                iram_patterns=iram_patterns,
+                flash_patterns=flash_patterns,
+                noinline_patterns=noinline_patterns,
+                hot_funcs=hot_funcs,
+                cold_funcs=cold_funcs,
+                target_features=clang_features,
+                force_all_minsize=force_all_minsize,
+                cross_shard_hot=cross_shard_hot,
+            )
+            if is_user:
+                user_bounds_traps += btraps
+                user_overflow_traps += otraps
+                if alwaysinline_patterns:
+                    new_text = promote_alwaysinline_functions(new_text, alwaysinline_patterns)
+            out_ll = rv32_ir_dir / fname
+            out_ll.write_text(new_text)
+            link_inputs.append(str(out_ll))
 
-    # Stage 3: Full-LTO Merge + Verify + Internalize + GlobalDCE + LLVM 23 Optimizer
-    t2 = time.perf_counter()
-    linked_bc = work_dir / f"{name}_linked.bc"
-    opt_ll = work_dir / f"{name}_opt.ll"
-    opt_bc = work_dir / f"{name}_opt.bc"
+        link_inputs.extend(rt_link_inputs)
 
-    run_cmd(["llvm-link", "-o", str(linked_bc)] + link_inputs)
+        t_retarget = (time.perf_counter() - t1) * 1000.0
 
-    # Preserve only hardware entry points and app descriptor so ALL dead std/rt code disappears!
-    # Division libcalls stay alive through opt so llc can synthesize them if needed, and
-    # rust-lld --gc-sections drops unused ESP_FLASH_FN(__*di3) sections at link time.
-    keep_syms = ",".join([
-        "esp_app_main",
-        "esp_early_hw_init",
-        "esp_on_cpu_trap",
-        "esp_uart_flush",
-        "blood_esp_app_desc",
-        "memcpy",
-        "memmove",
-        "memset",
-        "memcmp",
-        "__udivdi3",
-        "__umoddi3",
-        "__divdi3",
-        "__moddi3",
-    ])
-    # LLVM 23 removed `default<Oz>` in favor of `default<O2>` + `optsize minsize` attrs
-    opt_pass_level = "O2" if opt_level in ("Os", "Oz") else opt_level
-    opt_pipeline = f"verify,internalize,globaldce,default<{opt_pass_level}>,globaldce,verify"
-    run_cmd([
-        "opt",
-        f"-internalize-public-api-list={keep_syms}",
-        f"-passes={opt_pipeline}",
-        str(linked_bc),
-        "-o",
-        str(opt_bc),
-    ])
+        # Stage 3: Full-LTO Merge + Verify + Internalize + GlobalDCE + LLVM 23 Optimizer
+        t2 = time.perf_counter()
+        linked_bc = work_dir / f"{name}_linked.bc"
+        opt_ll = work_dir / f"{name}_opt.ll"
+        opt_bc = work_dir / f"{name}_opt.bc"
 
-    # Verify no live @llvm.wasm.* intrinsic references survived internalize+globaldce
-    # (string constants and comments are excluded via strip_llvm_comments_and_strings)
-    run_cmd(["llvm-dis", str(opt_bc), "-o", str(opt_ll)])
-    post_dce_ir = opt_ll.read_text()
-    live_wasm = [
-        l.strip()
-        for l in post_dce_ir.splitlines()
-        if has_live_wasm_intrinsic_ref(l, skip_declare=False)
-    ]
-    if live_wasm:
-        raise RuntimeError(
-            "Unsupported @llvm.wasm.* intrinsic(s) survived dead-code elimination into live RV32 code:\n  "
-            + "\n  ".join(live_wasm[:5])
+        run_cmd(["llvm-link", "-o", str(linked_bc)] + link_inputs)
+
+        # Preserve only hardware entry points and app descriptor so ALL dead std/rt code disappears!
+        # Division libcalls stay alive through opt so llc can synthesize them if needed, and
+        # rust-lld --gc-sections drops unused ESP_FLASH_FN(__*di3) sections at link time.
+        if wifi:
+            # Note: memcpy/memmove/memset/memcmp resolve from ESP32-C6 Mask ROM in wifi_rt/rom/esp32c6.rom.ld.
+            keep_syms = ",".join([
+                "esp_app_main",
+                "esp_uart_flush",
+                "blood_esp_app_desc",
+                "__udivdi3",
+                "__umoddi3",
+                "__divdi3",
+                "__moddi3",
+            ])
+        else:
+            keep_syms = ",".join([
+                "esp_app_main",
+                "esp_early_hw_init",
+                "esp_on_cpu_trap",
+                "esp_uart_flush",
+                "blood_esp_app_desc",
+                "memcpy",
+                "memmove",
+                "memset",
+                "memcmp",
+                "__udivdi3",
+                "__umoddi3",
+                "__divdi3",
+                "__moddi3",
+            ])
+        # LLVM 23 removed `default<Oz>` in favor of `default<O2>` + `optsize minsize` attrs
+        opt_pass_level = "O2" if opt_level in ("Os", "Oz") else opt_level
+        opt_pipeline = f"verify,internalize,globaldce,default<{opt_pass_level}>,globaldce,verify"
+        run_cmd([
+            "opt",
+            f"-internalize-public-api-list={keep_syms}",
+            f"-passes={opt_pipeline}",
+            str(linked_bc),
+            "-o",
+            str(opt_bc),
+        ])
+
+        # Verify no live @llvm.wasm.* intrinsic references survived internalize+globaldce
+        # (string constants and comments are excluded via strip_llvm_comments_and_strings)
+        run_cmd(["llvm-dis", str(opt_bc), "-o", str(opt_ll)])
+        post_dce_ir = opt_ll.read_text()
+        live_wasm = [
+            l.strip()
+            for l in post_dce_ir.splitlines()
+            if has_live_wasm_intrinsic_ref(l, skip_declare=False)
+        ]
+        if live_wasm:
+            raise RuntimeError(
+                "Unsupported @llvm.wasm.* intrinsic(s) survived dead-code elimination into live RV32 code:\n  "
+                + "\n  ".join(live_wasm[:5])
+            )
+        if keep_ir:
+            (out_dir / f"{name}_opt.ll").write_text(post_dce_ir)
+        t_lto_opt = (time.perf_counter() - t2) * 1000.0
+
+        # Stage 4: RV32IMAC Codegen (llc) + Link (rust-lld) + ESP32-C6 Image (esptool)
+        t3 = time.perf_counter()
+        app_o = work_dir / f"{name}.o"
+        elf_path = out_dir / f"{name}.elf"
+        bin_path = out_dir / f"{name}.bin"
+
+        llc_opt = "-O3" if opt_level in ("O3", "O2") else "-O2"
+        llc_cmd = [
+            "llc",
+            "-mtriple=riscv32-unknown-none-elf",
+            f"-mcpu={RV32_CPU}",
+            f"-mattr={RV32_FEATURES}",
+            "-relocation-model=static",
+            llc_opt,
+            "--function-sections",
+            "--data-sections",
+            "--filetype=obj",
+        ]
+        # ESP32-C6 HP Core microarchitecture: align hot RV32C loop headers to 4-byte
+        # fetch boundaries to avoid +1 cycle/iteration misaligned 32-bit fetch stalls!
+        if opt_level in ("O3", "O2"):
+            llc_cmd.append("--align-loops=4")
+        llc_cmd.extend([str(opt_bc), "-o", str(app_o)])
+        run_cmd(llc_cmd)
+
+        if wifi:
+            assert resolved_blobs_dir is not None
+            start_o = work_dir / "start_wifi.o"
+            wifi_osi_o = work_dir / "wifi_osi.o"
+            wifi_phy_o = work_dir / "wifi_phy_c6.o"
+            flash_store_o = work_dir / "flash_store.o"
+
+            run_cmd(clang_wifi_base + ["-c", str(wifi_rt_dir / "start_wifi.S"), "-o", str(start_o)])
+            for src_name, obj_path in (
+                ("wifi_osi.c", wifi_osi_o),
+                ("wifi_phy_c6.c", wifi_phy_o),
+                ("flash_store.c", flash_store_o),
+            ):
+                run_cmd(
+                    clang_wifi_base
+                    + ["-O2", "-ffunction-sections", "-fdata-sections", "-c", str(wifi_rt_dir / src_name), "-o", str(obj_path)]
+                )
+
+            rom_scripts = [wifi_rt_dir / "rom" / rom_ld for rom_ld in WIFI_ROM_SCRIPTS]
+            group_inputs = [app_o, wifi_osi_o, wifi_phy_o, flash_store_o] + [
+                resolved_blobs_dir / blob for blob in WIFI_BLOBS
+            ]
+            run_cmd(
+                build_wifi_lld_cmd(
+                    lld_bin=rust_lld,
+                    linker_script=wifi_rt_dir / "esp32c6_wifi.ld",
+                    rom_scripts=rom_scripts,
+                    start_obj=start_o,
+                    group_inputs=group_inputs,
+                    out_elf=elf_path,
+                    wifi_stack_kb=wifi_stack_kb,
+                )
+            )
+        else:
+            start_o = work_dir / "start.o"
+            run_cmd([
+                "clang",
+                "--target=riscv32-unknown-none-elf",
+                "-march=rv32imac_zicsr_zifencei",
+                "-mabi=ilp32",
+                "-ffreestanding",
+                "-nostdlib",
+                "-c",
+                str(rt_dir / "start.S"),
+                "-o",
+                str(start_o),
+            ])
+            run_cmd(build_lld_cmd(rust_lld, rt_dir / "esp32c6.ld", [start_o, app_o], elf_path))
+
+        run_cmd([
+            esptool_bin,
+            "--chip",
+            "esp32c6",
+            "elf2image",
+            "--flash-mode",
+            "dio",
+            "--flash-freq",
+            "80m",
+            "--flash-size",
+            "16MB",
+            "-o",
+            str(bin_path),
+            str(elf_path),
+        ])
+        t_codegen_link = (time.perf_counter() - t3) * 1000.0
+        t_total = (time.perf_counter() - t_total_start) * 1000.0
+
+        sections = parse_llvm_size(str(elf_path))
+        bin_bytes = bin_path.stat().st_size
+
+        return BuildStats(
+            entry=entry,
+            tiering=tiering,
+            opt_level=opt_level,
+            blood_ir_ms=round(t_blood_ir, 1),
+            retarget_ms=round(t_retarget, 1),
+            lto_opt_ms=round(t_lto_opt, 1),
+            codegen_link_ms=round(t_codegen_link, 1),
+            total_ms=round(t_total, 1),
+            hot_iram_functions=hot_funcs,
+            cold_flash_functions=cold_funcs,
+            prover_bounds_traps_in_user_ir=user_bounds_traps,
+            prover_overflow_traps_in_user_ir=user_overflow_traps,
+            elf_path=str(elf_path),
+            bin_path=str(bin_path),
+            bin_bytes=bin_bytes,
+            sections=sections,
         )
-    if keep_ir:
-        (out_dir / f"{name}_opt.ll").write_text(post_dce_ir)
-    t_lto_opt = (time.perf_counter() - t2) * 1000.0
-
-    # Stage 4: RV32IMAC Codegen (llc) + Link (rust-lld) + ESP32-C6 Image (esptool)
-    t3 = time.perf_counter()
-    start_o = work_dir / "start.o"
-    app_o = work_dir / f"{name}.o"
-    elf_path = out_dir / f"{name}.elf"
-    bin_path = out_dir / f"{name}.bin"
-
-    run_cmd([
-        "clang",
-        "--target=riscv32-unknown-none-elf",
-        "-march=rv32imac_zicsr_zifencei",
-        "-mabi=ilp32",
-        "-ffreestanding",
-        "-nostdlib",
-        "-c",
-        str(rt_dir / "start.S"),
-        "-o",
-        str(start_o),
-    ])
-
-    llc_opt = "-O3" if opt_level in ("O3", "O2") else "-O2"
-    llc_cmd = [
-        "llc",
-        "-mtriple=riscv32-unknown-none-elf",
-        f"-mcpu={RV32_CPU}",
-        f"-mattr={RV32_FEATURES}",
-        "-relocation-model=static",
-        llc_opt,
-        "--function-sections",
-        "--data-sections",
-        "--filetype=obj",
-    ]
-    # ESP32-C6 HP Core microarchitecture: align hot RV32C loop headers to 4-byte
-    # fetch boundaries to avoid +1 cycle/iteration misaligned 32-bit fetch stalls!
-    if opt_level in ("O3", "O2"):
-        llc_cmd.append("--align-loops=4")
-    llc_cmd.extend([str(opt_bc), "-o", str(app_o)])
-    run_cmd(llc_cmd)
-
-    run_cmd(build_lld_cmd(rust_lld, rt_dir / "esp32c6.ld", [start_o, app_o], elf_path))
-
-    run_cmd([
-        esptool_bin,
-        "--chip",
-        "esp32c6",
-        "elf2image",
-        "--flash-mode",
-        "dio",
-        "--flash-freq",
-        "80m",
-        "--flash-size",
-        "16MB",
-        "-o",
-        str(bin_path),
-        str(elf_path),
-    ])
-    t_codegen_link = (time.perf_counter() - t3) * 1000.0
-    t_total = (time.perf_counter() - t_total_start) * 1000.0
-
-    sections = parse_llvm_size(str(elf_path))
-    bin_bytes = bin_path.stat().st_size
-
-    if not keep_ir:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-    return BuildStats(
-        entry=entry,
-        tiering=tiering,
-        opt_level=opt_level,
-        blood_ir_ms=round(t_blood_ir, 1),
-        retarget_ms=round(t_retarget, 1),
-        lto_opt_ms=round(t_lto_opt, 1),
-        codegen_link_ms=round(t_codegen_link, 1),
-        total_ms=round(t_total, 1),
-        hot_iram_functions=hot_funcs,
-        cold_flash_functions=cold_funcs,
-        prover_bounds_traps_in_user_ir=user_bounds_traps,
-        prover_overflow_traps_in_user_ir=user_overflow_traps,
-        elf_path=str(elf_path),
-        bin_path=str(bin_path),
-        bin_bytes=bin_bytes,
-        sections=sections,
-    )
+    finally:
+        if not keep_ir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def main() -> int:
@@ -1375,8 +1718,16 @@ def main() -> int:
     ap.add_argument("--iram-fn", action="append", default=[], help="Substring pattern forcing functions into .iram1.text")
     ap.add_argument("--flash-fn", action="append", default=[], help="Substring pattern forcing functions into .flash.text")
     ap.add_argument("--noinline-fn", action="append", default=[], help="Substring pattern marking functions noinline")
+    ap.add_argument("--alwaysinline-fn", action="append", default=[], help="Substring pattern promoting matching @blood$... functions to alwaysinline")
     ap.add_argument("--keep-ir", action="store_true", help="Keep optimized LLVM IR (.ll) in output directory")
     ap.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
+    ap.add_argument("--wifi", action="store_true", help="Enable bare-metal ESP32-C6 Wi-Fi + QSPI Flash runtime and RF blobs")
+    ap.add_argument("--wifi-stack-kb", type=int, default=64, help="Wi-Fi main stack size in KiB (16..256, default 64)")
+    ap.add_argument("--ap-ssid", default=None, help="Override default SoftAP SSID (Wi-Fi mode)")
+    ap.add_argument("--sta-ssid", default=None, help="Connect in Wi-Fi STA mode to this SSID (Wi-Fi mode)")
+    ap.add_argument("--sta-pass-file", type=Path, default=None, help="Path to file containing Wi-Fi STA passphrase (never logged)")
+    ap.add_argument("--blobs-dir", type=Path, default=None, help="Directory containing the 12 Espressif ESP32-C6 Wi-Fi RF .a blobs")
+    ap.add_argument("--app-name", default=None, help="Optional BLOOD_ESP_APP_NAME string for esp_app_desc_t")
     ap.add_argument("--json", action="store_true", help="Print JSON build report")
     args = ap.parse_args()
 
@@ -1392,6 +1743,14 @@ def main() -> int:
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
         opt_label=args.opt_label,
+        wifi=args.wifi,
+        wifi_stack_kb=args.wifi_stack_kb,
+        ap_ssid=args.ap_ssid,
+        sta_ssid=args.sta_ssid,
+        sta_pass_file=args.sta_pass_file.resolve() if args.sta_pass_file else None,
+        blobs_dir=args.blobs_dir.resolve() if args.blobs_dir else None,
+        alwaysinline_patterns=args.alwaysinline_fn,
+        app_name=args.app_name,
     )
 
     if args.json:

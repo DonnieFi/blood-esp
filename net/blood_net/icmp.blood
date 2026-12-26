@@ -1,0 +1,68 @@
+namespace blood_net
+
+// RFC 792 ICMP Echo Request -> Echo Reply responder (zero heap, zero `unsafe`).
+
+pub const ICMP_ECHO_REPLY: u8 = 0
+pub const ICMP_ECHO_REQUEST: u8 = 8
+
+/// Process an incoming ICMP packet inside an already-validated IPv4 Ethernet frame.
+/// If it is a valid Echo Request addressed to `our_ip`, writes an Echo Reply into `tx`
+/// (preserving ID, sequence number, and payload up to Ethernet MTU) and returns the frame length.
+/// Returns `0` if the packet is ignored or invalid.
+@overflow(wrap)
+pub fn handle_icmp(
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    eth: EthHeader,
+    ip: Ipv4Header,
+    rx: [u8],
+    mut tx: [u8],
+    ip_id: u16,
+) -> u32 {
+    if ip.dst != our_ip {
+        return 0
+    }
+    if eth.src.is_zero() || eth.src.is_multicast() {
+        return 0
+    }
+    let icmp_off: u64 = ETH_HDR_LEN + ip.ihl_bytes
+    if ip.total_len < ip.ihl_bytes + ICMP_HDR_LEN {
+        return 0
+    }
+    let icmp_len: u64 = ip.total_len - ip.ihl_bytes
+    if icmp_off > rx.len() || icmp_len > rx.len() - icmp_off {
+        return 0
+    }
+    // Enforce standard 1500-byte IPv4 MTU (20 + icmp_len <= 1500) and tx buffer capacity.
+    if icmp_len > 1480 {
+        return 0
+    }
+    let out_len: u64 = 34 + icmp_len
+    if out_len > tx.len() || out_len > MAX_FRAME {
+        return 0
+    }
+
+    // Must be Echo Request (type 8, code 0) with valid RFC 1071 checksum.
+    if rx[icmp_off] != ICMP_ECHO_REQUEST || rx[icmp_off + 1] != 0 {
+        return 0
+    }
+    if hot_checksum_finish(hot_checksum_add(0, rx, icmp_off, icmp_len)) != 0 {
+        return 0
+    }
+
+    write_eth(mut tx, eth.src, our_mac, ETHERTYPE_IPV4)
+    write_ipv4(mut tx, our_ip, ip.src, IP_PROTO_ICMP, ip_id, icmp_len.to_u16())
+
+    // Copy ICMP header (ID + seq) and echo payload verbatim.
+    for i in 0..icmp_len {
+        tx[34 + i] = rx[icmp_off + i]
+    }
+    tx[34] = ICMP_ECHO_REPLY
+    tx[35] = 0
+    tx[36] = 0
+    tx[37] = 0
+    let csum = hot_checksum_finish(hot_checksum_add(0, tx, 34, icmp_len))
+    write_u16_be(mut tx, 36, csum)
+
+    out_len.to_u32()
+}

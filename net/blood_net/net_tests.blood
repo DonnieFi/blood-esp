@@ -1,0 +1,1870 @@
+namespace blood_net.tests
+
+// Comprehensive unit, integration, zero-heap `@budget`, and malformed-frame fuzz tests
+// for `blood_net` using a deterministic zero-heap in-memory `FrameDev` layer.
+
+priv const MOCK_QUEUE_CAP: u64 = 16
+priv const MOCK_QUEUE_MASK: u64 = 15
+
+priv const SRV_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0x02, 0xB1, 0x00, 0xD0, 0x00, 0x01] }
+priv const SRV_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 1] }
+priv const CLI1_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01] }
+priv const CLI1_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 2] }
+priv const CLI2_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02] }
+priv const CLI2_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 3] }
+priv const CLI3_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03] }
+priv const CLI3_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 4] }
+priv const CLI4_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x04] }
+priv const CLI4_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 5] }
+priv const CLI5_MAC: blood_net.MacAddr = blood_net.MacAddr { b: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x05] }
+priv const CLI5_IP: blood_net.Ipv4Addr = blood_net.Ipv4Addr { b: [192, 168, 4, 6] }
+priv const MC_PORT: u16 = 25565
+
+priv struct FrameSlot {
+    len: u32
+    data: [u8; 1536]
+}
+
+priv fn FrameSlot.empty() -> FrameSlot {
+    FrameSlot { len: 0, data: [0u8; 1536] }
+}
+
+priv struct MockState {
+    rx_q: [FrameSlot; 16]
+    rx_head: u64
+    rx_count: u64
+    tx_q: [FrameSlot; 16]
+    tx_head: u64
+    tx_count: u64
+    now_ms: u64
+    tx_fail: bool
+}
+
+priv fn MockState.new() -> MockState {
+    MockState {
+        rx_q: [
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+        ],
+        rx_head: 0,
+        rx_count: 0,
+        tx_q: [
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+            FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(), FrameSlot.empty(),
+        ],
+        tx_head: 0,
+        tx_count: 0,
+        now_ms: 1000,
+        tx_fail: false,
+    }
+}
+
+priv shareable service MockCtrl {
+    fn push_rx(frame: [u8], len: u32) -> bool
+    fn pop_tx(mut dst: [u8]) -> u32
+    fn tx_count() -> u32
+    fn clear_tx() -> ()
+    fn set_now_ms(t: u64) -> ()
+    fn advance_ms(dt: u64) -> ()
+    fn set_tx_fail(fail_tx: bool) -> ()
+}
+
+priv layer MockFrameDev: blood_net.FrameDev, MockCtrl {
+    let state: Shared<Mutex<MockState>> = Shared.new_mutex(MockState.new())
+
+    fn poll_rx(mut dst: [u8]) -> u32 {
+        state.with_mutex { mut s =>
+            if s.rx_count == 0 {
+                return 0
+            }
+            let idx = s.rx_head & MOCK_QUEUE_MASK
+            let n = s.rx_q[idx].len
+            let copy_len = if n.to_u64() > dst.len() { dst.len() } else { n.to_u64() }
+            for i in 0..copy_len {
+                dst[i] = s.rx_q[idx].data[i]
+            }
+            s.rx_head = (s.rx_head + 1) & MOCK_QUEUE_MASK
+            s.rx_count -= 1
+            copy_len.to_u32()
+        }
+    }
+
+    fn send_tx(frame: [u8], len: u32) -> bool {
+        state.with_mutex { mut s =>
+            if s.tx_fail {
+                return false
+            }
+            if s.tx_count >= MOCK_QUEUE_CAP {
+                return false
+            }
+            let idx = (s.tx_head + s.tx_count) & MOCK_QUEUE_MASK
+            let copy_len = if len.to_u64() > blood_net.MAX_FRAME {
+                blood_net.MAX_FRAME
+            } else if len.to_u64() > frame.len() {
+                frame.len()
+            } else {
+                len.to_u64()
+            }
+            for i in 0..copy_len {
+                s.tx_q[idx].data[i] = frame[i]
+            }
+            s.tx_q[idx].len = copy_len.to_u32()
+            s.tx_count += 1
+            true
+        }
+    }
+
+    fn now_ms() -> u64 {
+        state.with_mutex { s => s.now_ms }
+    }
+
+    fn push_rx(frame: [u8], len: u32) -> bool {
+        state.with_mutex { mut s =>
+            if s.rx_count >= MOCK_QUEUE_CAP {
+                return false
+            }
+            let idx = (s.rx_head + s.rx_count) & MOCK_QUEUE_MASK
+            let copy_len = if len.to_u64() > blood_net.MAX_FRAME {
+                blood_net.MAX_FRAME
+            } else if len.to_u64() > frame.len() {
+                frame.len()
+            } else {
+                len.to_u64()
+            }
+            for i in 0..copy_len {
+                s.rx_q[idx].data[i] = frame[i]
+            }
+            s.rx_q[idx].len = copy_len.to_u32()
+            s.rx_count += 1
+            true
+        }
+    }
+
+    fn pop_tx(mut dst: [u8]) -> u32 {
+        state.with_mutex { mut s =>
+            if s.tx_count == 0 {
+                return 0
+            }
+            let idx = s.tx_head & MOCK_QUEUE_MASK
+            let n = s.tx_q[idx].len
+            let copy_len = if n.to_u64() > dst.len() { dst.len() } else { n.to_u64() }
+            for i in 0..copy_len {
+                dst[i] = s.tx_q[idx].data[i]
+            }
+            s.tx_head = (s.tx_head + 1) & MOCK_QUEUE_MASK
+            s.tx_count -= 1
+            copy_len.to_u32()
+        }
+    }
+
+    fn tx_count() -> u32 {
+        state.with_mutex { s => s.tx_count.to_u32() }
+    }
+
+    fn clear_tx() -> () {
+        state.with_mutex { mut s =>
+            s.tx_head = 0
+            s.tx_count = 0
+        }
+    }
+
+    fn set_now_ms(t: u64) -> () {
+        state.with_mutex { mut s => s.now_ms = t }
+    }
+
+    fn advance_ms(dt: u64) -> () {
+        state.with_mutex { mut s => s.now_ms += dt }
+    }
+
+    fn set_tx_fail(fail_tx: bool) -> () {
+        state.with_mutex { mut s => s.tx_fail = fail_tx }
+    }
+}
+
+// ---------- Test Packet Builders (zero-heap!) ----------
+
+@overflow(wrap)
+priv fn build_client_icmp_echo(
+    mut out: [u8],
+    src_mac: blood_net.MacAddr,
+    dst_mac: blood_net.MacAddr,
+    src_ip: blood_net.Ipv4Addr,
+    dst_ip: blood_net.Ipv4Addr,
+    id: u16,
+    seq: u16,
+    payload: [u8],
+    payload_len: u64,
+) -> u32
+    requires out.len() >= 42 + payload_len && payload.len() >= payload_len
+{
+    let icmp_len: u64 = 8 + payload_len
+    blood_net.write_eth(mut out, dst_mac, src_mac, blood_net.ETHERTYPE_IPV4)
+    blood_net.write_ipv4(mut out, src_ip, dst_ip, blood_net.IP_PROTO_ICMP, 0x1234, icmp_len.to_u16())
+    out[34] = blood_net.ICMP_ECHO_REQUEST
+    out[35] = 0
+    blood_net.write_u16_be(mut out, 36, 0)
+    blood_net.write_u16_be(mut out, 38, id)
+    blood_net.write_u16_be(mut out, 40, seq)
+    for i in 0..payload_len {
+        out[42 + i] = payload[i]
+    }
+    let csum = blood_net.hot_checksum_finish(blood_net.hot_checksum_add(0, out, 34, icmp_len))
+    blood_net.write_u16_be(mut out, 36, csum)
+    (34 + icmp_len).to_u32()
+}
+
+@overflow(wrap)
+priv fn build_client_dhcp(
+    mut out: [u8],
+    client_mac: blood_net.MacAddr,
+    src_ip: blood_net.Ipv4Addr,
+    dst_ip: blood_net.Ipv4Addr,
+    dst_mac: blood_net.MacAddr,
+    xid: u32,
+    flags: u16,
+    ciaddr: blood_net.Ipv4Addr,
+    msg_type: u8,
+    has_req_ip: bool,
+    req_ip: blood_net.Ipv4Addr,
+    has_srv_id: bool,
+    srv_id: blood_net.Ipv4Addr,
+) -> u32
+    requires out.len() >= 342
+{
+    let base: u64 = 42
+    for i in 0..300u64 {
+        out[base + i] = 0
+    }
+    out[base] = 1      // BOOTREQUEST
+    out[base + 1] = 1  // Ethernet
+    out[base + 2] = 6  // HLEN
+    out[base + 3] = 0
+    blood_net.write_u32_be(mut out, base + 4, xid)
+    blood_net.write_u16_be(mut out, base + 10, flags)
+    ciaddr.write_to(mut out, base + 12)
+    client_mac.write_to(mut out, base + 28)
+    out[base + 236] = 0x63
+    out[base + 237] = 0x82
+    out[base + 238] = 0x53
+    out[base + 239] = 0x63
+
+    let p: u64 = base + 240
+    out[p] = 53
+    out[p + 1] = 1
+    out[p + 2] = msg_type
+    p += 3
+    if has_req_ip {
+        out[p] = 50
+        out[p + 1] = 4
+        req_ip.write_to(mut out, p + 2)
+        p += 6
+    }
+    if has_srv_id {
+        out[p] = 54
+        out[p + 1] = 4
+        srv_id.write_to(mut out, p + 2)
+        p += 6
+    }
+    out[p] = 255
+    p += 1
+    let dhcp_len: u16 = if p - base < 300 { 300u16 } else { (p - base).to_u16() }
+    blood_net.write_udp_packet(
+        mut out,
+        dst_mac,
+        client_mac,
+        src_ip,
+        dst_ip,
+        0x2222,
+        blood_net.DHCP_CLIENT_PORT,
+        blood_net.DHCP_SERVER_PORT,
+        dhcp_len,
+    )
+}
+
+@overflow(wrap)
+priv fn build_client_tcp(
+    mut out: [u8],
+    src_mac: blood_net.MacAddr,
+    dst_mac: blood_net.MacAddr,
+    src_ip: blood_net.Ipv4Addr,
+    dst_ip: blood_net.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    wnd: u16,
+    with_mss: bool,
+    mss: u16,
+    payload: [u8],
+    payload_off: u64,
+    payload_len: u64,
+) -> u32
+    requires out.len() >= 58 + payload_len && payload_off <= payload.len() && payload_len <= payload.len() - payload_off
+{
+    let hdr_len: u64 = if with_mss { 24 } else { 20 }
+    let tcp_len: u64 = hdr_len + payload_len
+    blood_net.write_eth(mut out, dst_mac, src_mac, blood_net.ETHERTYPE_IPV4)
+    blood_net.write_ipv4(mut out, src_ip, dst_ip, blood_net.IP_PROTO_TCP, 0x3333, tcp_len.to_u16())
+    blood_net.write_u16_be(mut out, 34, src_port)
+    blood_net.write_u16_be(mut out, 36, dst_port)
+    blood_net.write_u32_be(mut out, 38, seq)
+    blood_net.write_u32_be(mut out, 42, ack)
+    out[46] = if with_mss { 0x60 } else { 0x50 }
+    out[47] = flags
+    blood_net.write_u16_be(mut out, 48, wnd)
+    blood_net.write_u16_be(mut out, 50, 0)
+    blood_net.write_u16_be(mut out, 52, 0)
+    if with_mss {
+        out[54] = 2
+        out[55] = 4
+        blood_net.write_u16_be(mut out, 56, mss)
+    }
+    for i in 0..payload_len {
+        out[34 + hdr_len + i] = payload[payload_off + i]
+    }
+    let csum = blood_net.transport_checksum(src_ip, dst_ip, blood_net.IP_PROTO_TCP, out, 34, tcp_len)
+    blood_net.write_u16_be(mut out, 50, csum)
+    (34 + tcp_len).to_u32()
+}
+
+/// Helper: perform a 3-way TCP handshake from `(cli_mac, cli_ip, cli_port)` and return `(srv_isn + 1)`.
+@overflow(wrap)
+priv fn do_handshake(
+    mut stack: blood_net.NetStack,
+    cli_mac: blood_net.MacAddr,
+    cli_ip: blood_net.Ipv4Addr,
+    cli_port: u16,
+    cli_isn: u32,
+    cli_wnd: u16,
+    cli_mss: u16,
+) -> u32 needs { blood_net.FrameDev, MockCtrl } {
+    let pkt: [u8; 1536] = [0u8; 1536]
+    let empty: [u8; 1] = [0u8; 1]
+    let len = build_client_tcp(
+        mut pkt,
+        cli_mac,
+        SRV_MAC,
+        cli_ip,
+        SRV_IP,
+        cli_port,
+        MC_PORT,
+        cli_isn,
+        0,
+        blood_net.TCP_SYN,
+        cli_wnd,
+        true,
+        cli_mss,
+        empty,
+        0,
+        0,
+    )
+    let _ = MockCtrl.push_rx(pkt, len)
+    let _ = stack.poll()
+
+    let tx_len = MockCtrl.pop_tx(mut pkt)
+    assert tx_len == 58 // 14 Eth + 20 IP + 24 TCP (with MSS option)
+    let .Some(ip) = blood_net.parse_ipv4(pkt, tx_len.to_u64()) else {
+        assert false
+        return 0
+    }
+    let .Some(sa) = blood_net.parse_tcp(pkt, ip) else {
+        assert false
+        return 0
+    }
+    assert sa.flags == (blood_net.TCP_SYN | blood_net.TCP_ACK)
+    assert sa.ack == cli_isn + 1
+    assert sa.has_mss && sa.peer_mss == blood_net.TCP_MSS
+
+    let srv_nxt = sa.seq + 1
+    let ack_len = build_client_tcp(
+        mut pkt,
+        cli_mac,
+        SRV_MAC,
+        cli_ip,
+        SRV_IP,
+        cli_port,
+        MC_PORT,
+        cli_isn + 1,
+        srv_nxt,
+        blood_net.TCP_ACK,
+        cli_wnd,
+        false,
+        0,
+        empty,
+        0,
+        0,
+    )
+    let _ = MockCtrl.push_rx(pkt, ack_len)
+    let _ = stack.poll()
+    srv_nxt
+}
+
+/// Inspect a DHCP option value from a DHCP Ethernet frame; returns option length or 0 if absent.
+priv fn find_dhcp_opt(frame: [u8], frame_len: u64, target_code: u8, mut val_out: [u8]) -> u64 {
+    let base: u64 = 42
+    if frame_len < base + 241 {
+        return 0
+    }
+    let pos: u64 = base + 240
+    while pos < frame_len {
+        let code = frame[pos]
+        if code == 0 {
+            pos += 1
+            continue
+        }
+        if code == 255 {
+            break
+        }
+        if pos + 2 > frame_len {
+            break
+        }
+        let olen = frame[pos + 1].to_u64()
+        if pos + 2 + olen > frame_len {
+            break
+        }
+        if code == target_code {
+            let n = if olen > val_out.len() { val_out.len() } else { olen }
+            for i in 0..n {
+                val_out[i] = frame[pos + 2 + i]
+            }
+            return olen
+        }
+        pos += 2 + olen
+    }
+    0
+}
+
+// ============================================================================
+// 1. RFC 1071 Checksum Tests
+// ============================================================================
+
+test "RFC 1071 checksum known vectors (even, odd, IPv4, TCP, UDP)" {
+    // RFC 1071 Section 3 canonical vector: sum = 0xDDF2, complement = 0x220D.
+    let rfc_vec: [u8; 8] = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7]
+    let acc = blood_net.hot_checksum_add(0, rfc_vec, 0, 8)
+    assert blood_net.hot_checksum_finish(acc) == 0x220D
+
+    // Classic IPv4 20-byte header vector -> expected 0xB861.
+    let ip_hdr: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
+        0x00, 0x00, 0xC0, 0xA8, 0x00, 0x01, 0xC0, 0xA8, 0x00, 0xC7,
+    ]
+    let csum = blood_net.ipv4_checksum(ip_hdr, 0, 20)
+    assert csum == 0xB861
+    // Inserting computed checksum back yields 0x0000 on verification.
+    ip_hdr[10] = ((csum >> 8) & 0xFF).to_u8()
+    ip_hdr[11] = (csum & 0xFF).to_u8()
+    assert blood_net.ipv4_checksum(ip_hdr, 0, 20) == 0
+
+    // Odd-length payload check (5 bytes): 0x0102 + 0x0304 + 0x0500 = 0x0906 -> ~0x0906 = 0xF6F9.
+    let odd5: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05]
+    assert blood_net.hot_checksum_finish(blood_net.hot_checksum_add(0, odd5, 0, 5)) == 0xF6F9
+
+    // Single-byte odd payload: 0xAB -> word 0xAB00 -> ~0xAB00 = 0x54FF.
+    let odd1: [u8; 1] = [0xAB]
+    assert blood_net.hot_checksum_finish(blood_net.hot_checksum_add(0, odd1, 0, 1)) == 0x54FF
+
+    // Double carry fold check: 0xFFFF + 0xFFFF + 0x0001 = 0x1FFFF -> fold = 0x0000 -> ~ = 0xFFFF?
+    // Wait: 0xFFFF + 0xFFFF = 0x1FFFE -> fold = 0xFFFF -> + 0x0001 = 0x10000 -> fold = 0x0001 -> ~ = 0xFFFE.
+    let carries: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01]
+    assert blood_net.hot_checksum_finish(blood_net.hot_checksum_add(0, carries, 0, 6)) == 0xFFFE
+
+    // TCP pseudo-header checksum round-trip (odd 23-byte TCP segment).
+    let tcp_seg: [u8; 23] = [
+        0xC0, 0x01, 0x63, 0xDD, // src 49153 -> dst 25565
+        0x00, 0x00, 0x00, 0x01, // seq 1
+        0x00, 0x00, 0x00, 0x02, // ack 2
+        0x50, 0x18, 0x08, 0x00, // hdr 20, PSH|ACK, wnd 2048
+        0x00, 0x00, 0x00, 0x00, // csum=0, urg=0
+        0x41, 0x42, 0x43,       // "ABC" (odd payload!)
+    ]
+    let tcp_csum = blood_net.transport_checksum(CLI1_IP, SRV_IP, blood_net.IP_PROTO_TCP, tcp_seg, 0, 23)
+    assert tcp_csum != 0
+    blood_net.write_u16_be(mut tcp_seg, 16, tcp_csum)
+    assert blood_net.transport_checksum(CLI1_IP, SRV_IP, blood_net.IP_PROTO_TCP, tcp_seg, 0, 23) == 0
+
+    // UDP TX checksum maps 0x0000 -> 0xFFFF per RFC 768.
+    let udp_zero_case: [u8; 8] = [0u8; 8]
+    let c0 = blood_net.transport_checksum(
+        blood_net.Ipv4Addr.new(0, 0, 0, 0),
+        blood_net.Ipv4Addr.new(0, 0, 0, 0),
+        blood_net.IP_PROTO_UDP,
+        udp_zero_case,
+        0,
+        8,
+    )
+    // Craft checksum field to equal c0 so full sum is 0xFFFF -> finish = 0x0000 -> udp_tx_checksum = 0xFFFF.
+    blood_net.write_u16_be(mut udp_zero_case, 6, c0)
+    assert blood_net.udp_tx_checksum(
+        blood_net.Ipv4Addr.new(0, 0, 0, 0),
+        blood_net.Ipv4Addr.new(0, 0, 0, 0),
+        udp_zero_case,
+        0,
+        8,
+    ) == 0xFFFF
+}
+
+// ============================================================================
+// 2. ARP Request/Reply & 16-Entry LRU Cache Tests
+// ============================================================================
+
+test "ARP request triggers valid reply and updates 16-entry LRU cache" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let req: [u8; 64] = [0u8; 64]
+        let req_len = blood_net.build_arp_request(mut req, CLI1_MAC, CLI1_IP, SRV_IP)
+        assert req_len == 42
+
+        assert MockCtrl.push_rx(req, req_len)
+        let n = stack.poll()
+        assert n == 1
+        assert stack.stats.rx_frames == 1
+        assert stack.stats.tx_frames == 1
+
+        // Verify ARP table learned CLI1.
+        assert stack.arp.lookup(CLI1_IP) == .Some(CLI1_MAC)
+
+        // Verify ARP Reply contents.
+        let rep: [u8; 64] = [0u8; 64]
+        let rep_len = MockCtrl.pop_tx(mut rep)
+        assert rep_len == 42
+        let .Some(eth) = blood_net.parse_eth(rep, 42) else { assert false; return }
+        assert eth.dst == CLI1_MAC
+        assert eth.src == SRV_MAC
+        assert eth.ethertype == blood_net.ETHERTYPE_ARP
+        assert blood_net.read_u16_be(rep, 20) == blood_net.ARP_OP_REPLY
+        assert blood_net.MacAddr.read_from(rep, 22) == SRV_MAC
+        assert blood_net.Ipv4Addr.read_from(rep, 28) == SRV_IP
+        assert blood_net.MacAddr.read_from(rep, 32) == CLI1_MAC
+        assert blood_net.Ipv4Addr.read_from(rep, 38) == CLI1_IP
+
+        // ARP Request for a different IP learns sender but does NOT reply.
+        let other_req: [u8; 64] = [0u8; 64]
+        let _ = blood_net.build_arp_request(
+            mut other_req,
+            CLI2_MAC,
+            CLI2_IP,
+            blood_net.Ipv4Addr.new(192, 168, 4, 99),
+        )
+        assert MockCtrl.push_rx(other_req, 42)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+        assert stack.arp.lookup(CLI2_IP) == .Some(CLI2_MAC)
+
+        // Gratuitous ARP helper emits valid broadcast announcement.
+        assert stack.send_gratuitous_arp()
+        let garp_len = MockCtrl.pop_tx(mut rep)
+        assert garp_len == 42
+        assert blood_net.MacAddr.read_from(rep, 0) == blood_net.MacAddr.BROADCAST
+        assert blood_net.Ipv4Addr.read_from(rep, 28) == SRV_IP
+        assert blood_net.Ipv4Addr.read_from(rep, 38) == SRV_IP
+    }
+}
+
+test "ARP cache LRU eviction and anti-poisoning guards" {
+    let arp = blood_net.ArpTable.new()
+    // Poison attempts ignored (zero/broadcast IP, zero/multicast MAC).
+    arp.learn(blood_net.Ipv4Addr.ZERO, CLI1_MAC, 100)
+    arp.learn(blood_net.Ipv4Addr.BROADCAST, CLI1_MAC, 100)
+    arp.learn(CLI1_IP, blood_net.MacAddr.ZERO, 100)
+    arp.learn(CLI1_IP, blood_net.MacAddr.BROADCAST, 100)
+    arp.learn(CLI1_IP, blood_net.MacAddr.new(0x01, 0x00, 0x5E, 0x00, 0x00, 0x01), 100)
+    assert arp.lookup(CLI1_IP) == .None
+
+    // Fill all 16 entries with timestamps 10..160.
+    for i in 0..16u64 {
+        let ip = blood_net.Ipv4Addr.new(10, 0, 0, (i + 1).to_u8())
+        let mac = blood_net.MacAddr.new(0x02, 0, 0, 0, 0, (i + 1).to_u8())
+        arp.learn(ip, mac, (i + 1) * 10)
+    }
+    // Refresh entry #1 (10.0.0.1) to timestamp 500 so entry #2 (timestamp 20) becomes LRU!
+    arp.learn(
+        blood_net.Ipv4Addr.new(10, 0, 0, 1),
+        blood_net.MacAddr.new(0x02, 0, 0, 0, 0, 0x99),
+        500,
+    )
+    // Insert 17th IP -> must evict 10.0.0.2 and keep 10.0.0.1!
+    let ip17 = blood_net.Ipv4Addr.new(10, 0, 0, 17)
+    let mac17 = blood_net.MacAddr.new(0x02, 0, 0, 0, 0, 17)
+    arp.learn(ip17, mac17, 600)
+    assert arp.lookup(blood_net.Ipv4Addr.new(10, 0, 0, 2)) == .None
+    assert arp.lookup(blood_net.Ipv4Addr.new(10, 0, 0, 1)) == .Some(blood_net.MacAddr.new(0x02, 0, 0, 0, 0, 0x99))
+    assert arp.lookup(ip17) == .Some(mac17)
+}
+
+// ============================================================================
+// 3. ICMP Echo Request -> Reply Tests
+// ============================================================================
+
+test "ICMP echo round-trip preserves ID, seq, even & odd payloads, and rejects bad checksums" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let pkt: [u8; 256] = [0u8; 256]
+        let out: [u8; 256] = [0u8; 256]
+        let payload: [u8; 33] = [0u8; 33]
+        for i in 0..33u64 {
+            payload[i] = (0xA0 + i).to_u8()
+        }
+
+        // Odd-length (33-byte) ICMP payload ping!
+        let len = build_client_icmp_echo(mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP, 0xBEEF, 7, payload, 33)
+        assert MockCtrl.push_rx(pkt, len)
+        let _ = stack.poll()
+        assert stack.stats.pings_replied == 1
+
+        let rep_len = MockCtrl.pop_tx(mut out)
+        assert rep_len == len
+        let .Some(eth) = blood_net.parse_eth(out, rep_len.to_u64()) else { assert false; return }
+        assert eth.dst == CLI1_MAC && eth.src == SRV_MAC
+        let .Some(ip) = blood_net.parse_ipv4(out, rep_len.to_u64()) else { assert false; return }
+        assert ip.src == SRV_IP && ip.dst == CLI1_IP && ip.proto == blood_net.IP_PROTO_ICMP
+        assert out[34] == blood_net.ICMP_ECHO_REPLY
+        assert out[35] == 0
+        assert blood_net.read_u16_be(out, 38) == 0xBEEF
+        assert blood_net.read_u16_be(out, 40) == 7
+        assert blood_net.hot_checksum_finish(blood_net.hot_checksum_add(0, out, 34, 41)) == 0
+        for i in 0..33u64 {
+            assert out[42 + i] == payload[i]
+        }
+
+        // Corrupt 1 bit in ICMP checksum -> must be silently dropped!
+        pkt[36] = pkt[36] ^ 0x01
+        assert MockCtrl.push_rx(pkt, len)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+        assert stack.stats.pings_replied == 1
+    }
+}
+
+// ============================================================================
+// 4. DHCPv4 Server (DORA, Persistence, Multi-Client, NAK, Release) Tests
+// ============================================================================
+
+test "DHCPv4 full DORA flow, persistence on reconnect, multi-client pool, NAK & release" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let rx: [u8; 512] = [0u8; 512]
+        let tx: [u8; 512] = [0u8; 512]
+        let opt: [u8; 8] = [0u8; 8]
+
+        // 1. Client 1 DISCOVER -> OFFER 192.168.4.2
+        let d_len = build_client_dhcp(
+            mut rx,
+            CLI1_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0x1122_3344,
+            0x8000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_DISCOVER,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+        )
+        assert MockCtrl.push_rx(rx, d_len)
+        let _ = stack.poll()
+
+        let off_len = MockCtrl.pop_tx(mut tx)
+        assert off_len >= 342
+        let .Some(ip_off) = blood_net.parse_ipv4(tx, off_len.to_u64()) else { assert false; return }
+        let .Some(udp_off) = blood_net.parse_udp(tx, ip_off) else { assert false; return }
+        assert udp_off.src_port == 67 && udp_off.dst_port == 68
+        assert blood_net.read_u32_be(tx, 46) == 0x1122_3344 // xid matches
+        assert blood_net.Ipv4Addr.read_from(tx, 58) == CLI1_IP // yiaddr = 192.168.4.2
+        assert find_dhcp_opt(tx, off_len.to_u64(), 53, mut opt) == 1 && opt[0] == blood_net.DHCP_MSG_OFFER
+        assert find_dhcp_opt(tx, off_len.to_u64(), 54, mut opt) == 4 && blood_net.Ipv4Addr.read_from(opt, 0) == SRV_IP
+        assert find_dhcp_opt(tx, off_len.to_u64(), 51, mut opt) == 4 && blood_net.read_u32_be(opt, 0) == 3600
+        assert find_dhcp_opt(tx, off_len.to_u64(), 1, mut opt) == 4 && blood_net.Ipv4Addr.read_from(opt, 0) == blood_net.Ipv4Addr.new(255, 255, 255, 0)
+        assert find_dhcp_opt(tx, off_len.to_u64(), 3, mut opt) == 4 && blood_net.Ipv4Addr.read_from(opt, 0) == SRV_IP
+        assert find_dhcp_opt(tx, off_len.to_u64(), 6, mut opt) == 4 && blood_net.Ipv4Addr.read_from(opt, 0) == SRV_IP
+        assert stack.stats.dhcp_leases == 0 // OFFER is tentative until REQUEST
+
+        // 2. Client 1 REQUEST -> ACK 192.168.4.2
+        let r_len = build_client_dhcp(
+            mut rx,
+            CLI1_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0x1122_3344,
+            0x8000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_REQUEST,
+            true,
+            CLI1_IP,
+            true,
+            SRV_IP,
+        )
+        assert MockCtrl.push_rx(rx, r_len)
+        let _ = stack.poll()
+
+        let ack_len = MockCtrl.pop_tx(mut tx)
+        assert ack_len >= 342
+        assert blood_net.Ipv4Addr.read_from(tx, 58) == CLI1_IP
+        assert find_dhcp_opt(tx, ack_len.to_u64(), 53, mut opt) == 1 && opt[0] == blood_net.DHCP_MSG_ACK
+        assert stack.stats.dhcp_leases == 1
+        assert stack.arp.lookup(CLI1_IP) == .Some(CLI1_MAC)
+
+        // 3. Client 2 DORA -> gets 192.168.4.3
+        let d2_len = build_client_dhcp(
+            mut rx,
+            CLI2_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0x5566_7788,
+            0x0000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_DISCOVER,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+        )
+        assert MockCtrl.push_rx(rx, d2_len)
+        let _ = stack.poll()
+        let off2_len = MockCtrl.pop_tx(mut tx)
+        assert off2_len >= 342
+        assert blood_net.Ipv4Addr.read_from(tx, 58) == CLI2_IP
+
+        let r2_len = build_client_dhcp(
+            mut rx,
+            CLI2_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0x5566_7788,
+            0x0000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_REQUEST,
+            true,
+            CLI2_IP,
+            true,
+            SRV_IP,
+        )
+        assert MockCtrl.push_rx(rx, r2_len)
+        let _ = stack.poll()
+        let ack2_len = MockCtrl.pop_tx(mut tx)
+        assert ack2_len >= 342
+        assert blood_net.Ipv4Addr.read_from(tx, 58) == CLI2_IP
+        assert find_dhcp_opt(tx, ack2_len.to_u64(), 53, mut opt) == 1 && opt[0] == blood_net.DHCP_MSG_ACK
+        assert stack.stats.dhcp_leases == 2
+
+        // 4. Client 1 reconnects (new DISCOVER) -> gets the SAME IP 192.168.4.2!
+        let d1_again = build_client_dhcp(
+            mut rx,
+            CLI1_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0x9999_0001,
+            0x8000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_DISCOVER,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+        )
+        assert MockCtrl.push_rx(rx, d1_again)
+        let _ = stack.poll()
+        let off1_again = MockCtrl.pop_tx(mut tx)
+        assert off1_again >= 342
+        assert blood_net.Ipv4Addr.read_from(tx, 58) == CLI1_IP
+
+        // 5. Client 3 roaming from foreign subnet requests 192.168.1.77 -> receives DHCPNAK!
+        let nak_req = build_client_dhcp(
+            mut rx,
+            CLI3_MAC,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.Ipv4Addr.BROADCAST,
+            blood_net.MacAddr.BROADCAST,
+            0xAAAA_BBBB,
+            0x8000,
+            blood_net.Ipv4Addr.ZERO,
+            blood_net.DHCP_MSG_REQUEST,
+            true,
+            blood_net.Ipv4Addr.new(192, 168, 1, 77),
+            false,
+            blood_net.Ipv4Addr.ZERO,
+        )
+        assert MockCtrl.push_rx(rx, nak_req)
+        let _ = stack.poll()
+        let nak_len = MockCtrl.pop_tx(mut tx)
+        assert nak_len >= 342
+        assert find_dhcp_opt(tx, nak_len.to_u64(), 53, mut opt) == 1 && opt[0] == blood_net.DHCP_MSG_NAK
+
+        // 6. Client 2 sends DHCPRELEASE -> active lease count drops from 2 to 1!
+        let rel_len = build_client_dhcp(
+            mut rx,
+            CLI2_MAC,
+            CLI2_IP,
+            SRV_IP,
+            SRV_MAC,
+            0xCCCC_DDDD,
+            0,
+            CLI2_IP,
+            blood_net.DHCP_MSG_RELEASE,
+            false,
+            blood_net.Ipv4Addr.ZERO,
+            true,
+            SRV_IP,
+        )
+        assert MockCtrl.push_rx(rx, rel_len)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+        assert stack.stats.dhcp_leases == 1
+    }
+}
+
+// ============================================================================
+// 5. TCP Full Protocol Tests
+// ============================================================================
+
+test "TCP 3-way handshake, >4KB bidirectional streaming echo, and sequence wraparound" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        // Start client ISN near u32.MAX to simultaneously prove 32-bit wraparound!
+        let cli_isn: u32 = 0xFFFF_F800
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50001, cli_isn, 8192, 1460)
+        assert stack.conn_is_open(0)
+        assert stack.take_accepted(0)
+        assert !stack.take_accepted(0) // returned once!
+        assert stack.stats.active_conns == 1
+
+        // Prepare 5120 bytes (> 4 KB, > 2 * RX_BUF_CAP) deterministic pattern.
+        let total: u64 = 5120
+        let src_data: [u8; 5120] = [0u8; 5120]
+        let echoed: [u8; 5120] = [0u8; 5120]
+        for i in 0..total {
+            src_data[i] = ((i * 37 + 13) & 0xFF).to_u8()
+        }
+
+        let cli_seq: u32 = cli_isn.wrapping_add(1)
+        let cli_sent: u64 = 0
+        let cli_recv: u64 = 0
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let app_buf: [u8; 1024] = [0u8; 1024]
+        let empty: [u8; 1] = [0u8; 1]
+
+        // Stream all 5120 bytes in 640-byte chunks, reading & echoing incrementally.
+        let guard_iters: u32 = 0
+        while cli_recv < total && guard_iters < 200 {
+            guard_iters += 1
+
+            // Client sends next chunk (up to 640 bytes).
+            if cli_sent < total {
+                let rem = total - cli_sent
+                let chunk = if rem > 640 { 640u64 } else { rem }
+                let len = build_client_tcp(
+                    mut pkt,
+                    CLI1_MAC,
+                    SRV_MAC,
+                    CLI1_IP,
+                    SRV_IP,
+                    50001,
+                    MC_PORT,
+                    cli_seq,
+                    srv_nxt,
+                    blood_net.TCP_ACK | blood_net.TCP_PSH,
+                    8192,
+                    false,
+                    0,
+                    src_data,
+                    cli_sent,
+                    chunk,
+                )
+                assert MockCtrl.push_rx(pkt, len)
+                cli_seq = cli_seq.wrapping_add(chunk.to_u32())
+                cli_sent += chunk
+            }
+
+            let _ = stack.poll()
+
+            // Server application echoes everything available from rx_buf -> tx_buf.
+            while stack.rx_available(0) > 0 {
+                let first_peek = stack.rx_peek(0, 0)
+                let got = stack.rx_read(0, mut app_buf, 1024)
+                assert got > 0
+                assert app_buf[0] == first_peek
+                let wrote = stack.tx_write(0, app_buf, got)
+                assert wrote == got
+            }
+
+            let _ = stack.poll()
+
+            // Drain wire TX from server and verify/collect echoed payload bytes.
+            let got_new_data = false
+            while MockCtrl.tx_count() > 0 {
+                let tx_len = MockCtrl.pop_tx(mut pkt)
+                let .Some(ip) = blood_net.parse_ipv4(pkt, tx_len.to_u64()) else { assert false; return }
+                let .Some(seg) = blood_net.parse_tcp(pkt, ip) else { assert false; return }
+                if seg.payload_len > 0 {
+                    assert seg.seq == srv_nxt
+                    for k in 0..seg.payload_len.to_u64() {
+                        echoed[cli_recv + k] = pkt[seg.payload_off + k]
+                    }
+                    cli_recv += seg.payload_len.to_u64()
+                    srv_nxt = srv_nxt.wrapping_add(seg.payload_len)
+                    got_new_data = true
+                }
+            }
+
+            // Client ACKs received server data.
+            if got_new_data {
+                let ack_len = build_client_tcp(
+                    mut pkt,
+                    CLI1_MAC,
+                    SRV_MAC,
+                    CLI1_IP,
+                    SRV_IP,
+                    50001,
+                    MC_PORT,
+                    cli_seq,
+                    srv_nxt,
+                    blood_net.TCP_ACK,
+                    8192,
+                    false,
+                    0,
+                    empty,
+                    0,
+                    0,
+                )
+                assert MockCtrl.push_rx(pkt, ack_len)
+                let _ = stack.poll()
+            }
+        }
+
+        assert cli_recv == total
+        for i in 0..total {
+            assert echoed[i] == src_data[i]
+        }
+        assert stack.tx_free(0) == blood_net.TX_BUF_CAP.to_u32()
+        assert stack.stats.rx_bytes == total
+        assert stack.stats.tx_bytes == total
+    }
+}
+
+test "TCP RX & TX window backpressure and proactive Window Update ACK" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let cli_isn: u32 = 10_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50002, cli_isn, 300, 1440)
+        let cli_seq: u32 = cli_isn + 1
+
+        // --- RX backpressure: fill 2048-byte RX ring in two 1024-byte segments ---
+        let chunk: [u8; 1024] = [0x5Au8; 1024]
+        let pkt: [u8; 1536] = [0u8; 1536]
+        for s in 0..2u32 {
+            let l = build_client_tcp(
+                mut pkt,
+                CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+                50002, MC_PORT, cli_seq, srv_nxt,
+                blood_net.TCP_ACK, 300, false, 0, chunk, 0, 1024,
+            )
+            assert MockCtrl.push_rx(pkt, l)
+            cli_seq += 1024
+        }
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 2048
+
+        // Last ACK from server must advertise rcv_wnd == 0!
+        let last_wnd: u16 = 9999
+        while MockCtrl.tx_count() > 0 {
+            let tl = MockCtrl.pop_tx(mut pkt)
+            let .Some(ip) = blood_net.parse_ipv4(pkt, tl.to_u64()) else { assert false; return }
+            let .Some(seg) = blood_net.parse_tcp(pkt, ip) else { assert false; return }
+            last_wnd = seg.window
+        }
+        assert last_wnd == 0
+
+        // Extra 100 bytes sent while RX ring full must NOT corrupt rx_buf or advance rcv_nxt.
+        let extra: [u8; 100] = [0xEEu8; 100]
+        let el = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50002, MC_PORT, cli_seq, srv_nxt,
+            blood_net.TCP_ACK, 300, false, 0, extra, 0, 100,
+        )
+        assert MockCtrl.push_rx(pkt, el)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 2048
+        MockCtrl.clear_tx()
+
+        // App drains 1536 bytes -> next poll MUST emit a proactive Window Update ACK!
+        let app: [u8; 1536] = [0u8; 1536]
+        assert stack.rx_read(0, mut app, 1536) == 1536
+        assert stack.rx_available(0) == 512
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let wu_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(wu_ip) = blood_net.parse_ipv4(pkt, wu_len.to_u64()) else { assert false; return }
+        let .Some(wu_seg) = blood_net.parse_tcp(pkt, wu_ip) else { assert false; return }
+        assert wu_seg.window == 1536
+        assert wu_seg.ack == cli_seq // still waiting for the dropped extra bytes!
+
+        // --- TX backpressure: peer advertised peer_wnd = 300; write 800 bytes ---
+        let tx_data: [u8; 800] = [0x77u8; 800]
+        assert stack.tx_write(0, tx_data, 800) == 800
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let d_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(d_ip) = blood_net.parse_ipv4(pkt, d_len.to_u64()) else { assert false; return }
+        let .Some(d_seg) = blood_net.parse_tcp(pkt, d_ip) else { assert false; return }
+        assert d_seg.payload_len == 300 // strictly clamped to peer_wnd!
+
+        // Another poll before ACK sends nothing more (window full).
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+
+        // Peer ACKs 300 bytes and widens window to 4096 -> server immediately flushes remaining 500!
+        let empty: [u8; 1] = [0u8; 1]
+        let ack_l = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50002, MC_PORT, cli_seq, srv_nxt + 300,
+            blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, ack_l)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let d2_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(d2_ip) = blood_net.parse_ipv4(pkt, d2_len.to_u64()) else { assert false; return }
+        let .Some(d2_seg) = blood_net.parse_tcp(pkt, d2_ip) else { assert false; return }
+        assert d2_seg.seq == srv_nxt + 300
+        assert d2_seg.payload_len == 500
+    }
+}
+
+test "TCP packet loss + exponential RTO retransmission recovery" {
+    provide { MockFrameDev } {
+        MockCtrl.set_now_ms(1000)
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let cli_isn: u32 = 20_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50003, cli_isn, 4096, 1440)
+
+        let msg: [u8; 64] = [0x42u8; 64]
+        assert stack.tx_write(0, msg, 64) == 64
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        // Drop first transmission!
+        MockCtrl.clear_tx()
+
+        // t = 1100 (+100 ms): must NOT retransmit yet (RTO = 120 ms).
+        MockCtrl.advance_ms(100)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+
+        // t = 1120 (+120 ms): 1st RTO retransmission!
+        MockCtrl.advance_ms(20)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let r1_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(r1_ip) = blood_net.parse_ipv4(pkt, r1_len.to_u64()) else { assert false; return }
+        let .Some(r1_seg) = blood_net.parse_tcp(pkt, r1_ip) else { assert false; return }
+        assert r1_seg.seq == srv_nxt && r1_seg.payload_len == 64
+
+        // Drop again! Next RTO doubled to 240 ms -> t = 1359 (+239 ms) must NOT fire.
+        MockCtrl.advance_ms(239)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+
+        // t = 1360 (+240 ms): 2nd RTO retransmission!
+        MockCtrl.advance_ms(1)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let r2_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(r2_ip) = blood_net.parse_ipv4(pkt, r2_len.to_u64()) else { assert false; return }
+        let .Some(r2_seg) = blood_net.parse_tcp(pkt, r2_ip) else { assert false; return }
+        assert r2_seg.seq == srv_nxt && r2_seg.payload_len == 64
+
+        // Peer receives and ACKs -> TX buffer frees & RTO resets to 250 ms!
+        let empty: [u8; 1] = [0u8; 1]
+        let ack_l = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50003, MC_PORT, cli_isn + 1, srv_nxt + 64,
+            blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, ack_l)
+        let _ = stack.poll()
+        assert stack.tx_free(0) == blood_net.TX_BUF_CAP.to_u32()
+        assert stack.conns[0].rto_ms == blood_net.TCP_RTO_INIT_MS
+    }
+}
+
+test "TCP 3 dup-ACK fast retransmit fires immediately without waiting for RTO" {
+    provide { MockFrameDev } {
+        MockCtrl.set_now_ms(5000)
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let cli_isn: u32 = 30_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50004, cli_isn, 8192, 1440)
+
+        // Write 2880 bytes (2 MSS segments in flight).
+        let big: [u8; 2880] = [0u8; 2880]
+        for i in 0..2880u64 {
+            big[i] = (i & 0xFF).to_u8()
+        }
+        assert stack.tx_write(0, big, 2880) == 2880
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 2
+        MockCtrl.clear_tx() // pretend segment 1 was dropped, segment 2 arrived!
+
+        // Only +10 ms elapsed (far below 250 ms RTO): send 3 duplicate ACKs for srv_nxt!
+        MockCtrl.advance_ms(10)
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let empty: [u8; 1] = [0u8; 1]
+        for _ in 0..3u32 {
+            let l = build_client_tcp(
+                mut pkt,
+                CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+                50004, MC_PORT, cli_isn + 1, srv_nxt,
+                blood_net.TCP_ACK, 8192, false, 0, empty, 0, 0,
+            )
+            assert MockCtrl.push_rx(pkt, l)
+        }
+        let _ = stack.poll()
+
+        // Server MUST have fast-retransmitted segment 1 immediately!
+        assert MockCtrl.tx_count() == 1
+        let fr_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(fr_ip) = blood_net.parse_ipv4(pkt, fr_len.to_u64()) else { assert false; return }
+        let .Some(fr_seg) = blood_net.parse_tcp(pkt, fr_ip) else { assert false; return }
+        assert fr_seg.seq == srv_nxt
+        assert fr_seg.payload_len == 1440
+        assert pkt[fr_seg.payload_off] == 0
+        assert pkt[fr_seg.payload_off + 1] == 1
+
+        // Peer now ACKs both segments (cumulative ACK for srv_nxt + 2880).
+        let ack_l = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50004, MC_PORT, cli_isn + 1, srv_nxt + 2880,
+            blood_net.TCP_ACK, 8192, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, ack_l)
+        let _ = stack.poll()
+        assert stack.tx_free(0) == blood_net.TX_BUF_CAP.to_u32()
+    }
+}
+
+test "TCP out-of-order rejection, duplicate re-ACK, and partial-overlap trimming" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let cli_isn: u32 = 40_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50005, cli_isn, 4096, 1440)
+        let base_seq = cli_isn + 1
+
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let s1: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+        let s2: [u8; 4] = [0x55, 0x66, 0x77, 0x88]
+
+        // 1. Out-of-order segment s2 arrives BEFORE s1 -> rejected + dup-ACK for base_seq!
+        let l_ooo = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50005, MC_PORT, base_seq + 4, srv_nxt,
+            blood_net.TCP_ACK, 4096, false, 0, s2, 0, 4,
+        )
+        assert MockCtrl.push_rx(pkt, l_ooo)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 0
+        assert MockCtrl.tx_count() == 1
+        let d_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(d_ip) = blood_net.parse_ipv4(pkt, d_len.to_u64()) else { assert false; return }
+        let .Some(d_seg) = blood_net.parse_tcp(pkt, d_ip) else { assert false; return }
+        assert d_seg.ack == base_seq
+
+        // 2. Deliver s1 in order -> accepted!
+        let l_s1 = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50005, MC_PORT, base_seq, srv_nxt,
+            blood_net.TCP_ACK, 4096, false, 0, s1, 0, 4,
+        )
+        assert MockCtrl.push_rx(pkt, l_s1)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 4
+        MockCtrl.clear_tx()
+
+        // 3. Retransmit duplicate s1 -> re-ACKed cleanly, rx_available stays 4!
+        assert MockCtrl.push_rx(pkt, l_s1)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 4
+        assert MockCtrl.tx_count() == 1
+        MockCtrl.clear_tx()
+
+        // 4. Overlapping segment starting 2 bytes before rcv_nxt (2 old + 4 new bytes)!
+        let overlap: [u8; 6] = [0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        let l_ov = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50005, MC_PORT, base_seq + 2, srv_nxt,
+            blood_net.TCP_ACK, 4096, false, 0, overlap, 0, 6,
+        )
+        assert MockCtrl.push_rx(pkt, l_ov)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 8
+
+        let got: [u8; 8] = [0u8; 8]
+        assert stack.rx_read(0, mut got, 8) == 8
+        assert got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33 && got[3] == 0x44
+        assert got[4] == 0x55 && got[5] == 0x66 && got[6] == 0x77 && got[7] == 0x88
+    }
+}
+
+test "TCP graceful FIN close (passive & active) and RST handling" {
+    provide { MockFrameDev } {
+        MockCtrl.set_now_ms(10_000)
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let empty: [u8; 1] = [0u8; 1]
+
+        // --- Case A: Passive close (client sends payload + FIN) ---
+        let cli_isn: u32 = 50_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 50010, cli_isn, 4096, 1440)
+        assert stack.take_accepted(0)
+        let tail: [u8; 3] = [0x01, 0x02, 0x03]
+        let fin_l = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50010, MC_PORT, cli_isn + 1, srv_nxt,
+            blood_net.TCP_ACK | blood_net.TCP_FIN, 4096, false, 0, tail, 0, 3,
+        )
+        assert MockCtrl.push_rx(pkt, fin_l)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .CloseWait
+        assert stack.conn_peer_closed(0)
+        assert stack.rx_available(0) == 3
+
+        // Verify server ACKed payload + FIN (cli_isn + 1 + 3 + 1 = cli_isn + 5).
+        let a_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(a_ip) = blood_net.parse_ipv4(pkt, a_len.to_u64()) else { assert false; return }
+        let .Some(a_seg) = blood_net.parse_tcp(pkt, a_ip) else { assert false; return }
+        assert a_seg.ack == cli_isn + 5
+
+        // App reads remaining bytes then calls close_conn -> LastAck + FIN|ACK!
+        let rbuf: [u8; 8] = [0u8; 8]
+        assert stack.rx_read(0, mut rbuf, 8) == 3
+        assert rbuf[0] == 1 && rbuf[1] == 2 && rbuf[2] == 3
+        stack.close_conn(0)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .LastAck
+        let sf_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(sf_ip) = blood_net.parse_ipv4(pkt, sf_len.to_u64()) else { assert false; return }
+        let .Some(sf_seg) = blood_net.parse_tcp(pkt, sf_ip) else { assert false; return }
+        assert sf_seg.flags == (blood_net.TCP_FIN | blood_net.TCP_ACK)
+        assert sf_seg.seq == srv_nxt
+
+        // Client ACKs server FIN -> Closed + take_closed == true once!
+        let final_ack = build_client_tcp(
+            mut pkt,
+            CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            50010, MC_PORT, cli_isn + 5, srv_nxt + 1,
+            blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, final_ack)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .Closed
+        assert stack.take_closed(0)
+        assert !stack.take_closed(0)
+
+        // --- Case B: Active close with pending TX data -> drains TX before FIN ---
+        let srv_nxt2 = do_handshake(mut stack, CLI2_MAC, CLI2_IP, 50011, 60_000, 4096, 1440)
+        assert stack.take_accepted(0)
+        let bye: [u8; 4] = [0x42, 0x59, 0x45, 0x21]
+        assert stack.tx_write(0, bye, 4) == 4
+        stack.close_conn(0)
+        let _ = stack.poll()
+        // Data sent first, still Established until data is ACKed.
+        assert stack.conn_state(0) == .Established
+        let d_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(d_ip) = blood_net.parse_ipv4(pkt, d_len.to_u64()) else { assert false; return }
+        let .Some(d_seg) = blood_net.parse_tcp(pkt, d_ip) else { assert false; return }
+        assert d_seg.payload_len == 4
+
+        // Client ACKs data -> server immediately sends FIN|ACK and enters FinWait1!
+        let ack_data = build_client_tcp(
+            mut pkt,
+            CLI2_MAC, SRV_MAC, CLI2_IP, SRV_IP,
+            50011, MC_PORT, 60_001, srv_nxt2 + 4,
+            blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, ack_data)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .FinWait1
+        let fin2_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(f2_ip) = blood_net.parse_ipv4(pkt, fin2_len.to_u64()) else { assert false; return }
+        let .Some(f2_seg) = blood_net.parse_tcp(pkt, f2_ip) else { assert false; return }
+        assert f2_seg.flags == (blood_net.TCP_FIN | blood_net.TCP_ACK)
+        assert f2_seg.seq == srv_nxt2 + 4
+
+        // Client replies with FIN|ACK -> FinWait1 -> FinWait2 -> TimeWait!
+        let cli_fin_ack = build_client_tcp(
+            mut pkt,
+            CLI2_MAC, SRV_MAC, CLI2_IP, SRV_IP,
+            50011, MC_PORT, 60_001, srv_nxt2 + 5,
+            blood_net.TCP_FIN | blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, cli_fin_ack)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .TimeWait
+        assert stack.take_closed(0)
+        MockCtrl.clear_tx()
+
+        // After 2000 ms TimeWait expires -> Closed (no duplicate take_closed!).
+        MockCtrl.advance_ms(blood_net.TCP_TIMEWAIT_MS)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .Closed
+        assert !stack.take_closed(0)
+
+        // --- Case C: Incoming RST aborts slot; server abort_conn sends RST|ACK ---
+        let srv_nxt3 = do_handshake(mut stack, CLI3_MAC, CLI3_IP, 50012, 70_000, 4096, 1440)
+        assert stack.take_accepted(0)
+        // Out-of-window spoofed RST ignored!
+        let bad_rst = build_client_tcp(
+            mut pkt,
+            CLI3_MAC, SRV_MAC, CLI3_IP, SRV_IP,
+            50012, MC_PORT, 70_001 + 10_000, srv_nxt3,
+            blood_net.TCP_RST, 0, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, bad_rst)
+        let _ = stack.poll()
+        assert stack.conn_is_open(0)
+
+        // Valid in-window RST aborts immediately!
+        let good_rst = build_client_tcp(
+            mut pkt,
+            CLI3_MAC, SRV_MAC, CLI3_IP, SRV_IP,
+            50012, MC_PORT, 70_001, srv_nxt3,
+            blood_net.TCP_RST, 0, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, good_rst)
+        let _ = stack.poll()
+        assert !stack.conn_is_open(0)
+        assert stack.take_closed(0)
+
+        // Server-initiated abort_conn frees slot immediately and emits RST|ACK on next poll!
+        let _ = do_handshake(mut stack, CLI4_MAC, CLI4_IP, 50013, 80_000, 4096, 1440)
+        assert stack.conn_is_open(0)
+        stack.abort_conn(0)
+        assert !stack.conn_is_open(0)
+        assert stack.stats.active_conns == 0
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let rst_out_len = MockCtrl.pop_tx(mut pkt)
+        let .Some(ro_ip) = blood_net.parse_ipv4(pkt, rst_out_len.to_u64()) else { assert false; return }
+        let .Some(ro_seg) = blood_net.parse_tcp(pkt, ro_ip) else { assert false; return }
+        assert (ro_seg.flags & blood_net.TCP_RST) != 0
+    }
+}
+
+test "TCP 4 simultaneous clients + TimeWait slot reclamation by 5th client" {
+    provide { MockFrameDev } {
+        MockCtrl.set_now_ms(20_000)
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let s0 = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 51001, 1000, 4096, 1440)
+        let s1 = do_handshake(mut stack, CLI2_MAC, CLI2_IP, 51002, 2000, 4096, 1440)
+        let s2 = do_handshake(mut stack, CLI3_MAC, CLI3_IP, 51003, 3000, 4096, 1440)
+        let s3 = do_handshake(mut stack, CLI4_MAC, CLI4_IP, 51004, 4000, 4096, 1440)
+
+        assert stack.stats.active_conns == 4
+        for slot in 0..4u64 {
+            assert stack.conn_is_open(slot)
+            assert stack.take_accepted(slot)
+        }
+
+        // Send unique tagged payload on all 4 connections simultaneously!
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let tag0: [u8; 2] = [0xA0, 0x01]
+        let tag1: [u8; 2] = [0xA1, 0x02]
+        let tag2: [u8; 2] = [0xA2, 0x03]
+        let tag3: [u8; 2] = [0xA3, 0x04]
+        let l0 = build_client_tcp(mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP, 51001, MC_PORT, 1001, s0, blood_net.TCP_ACK, 4096, false, 0, tag0, 0, 2)
+        assert MockCtrl.push_rx(pkt, l0)
+        let l1 = build_client_tcp(mut pkt, CLI2_MAC, SRV_MAC, CLI2_IP, SRV_IP, 51002, MC_PORT, 2001, s1, blood_net.TCP_ACK, 4096, false, 0, tag1, 0, 2)
+        assert MockCtrl.push_rx(pkt, l1)
+        let l2 = build_client_tcp(mut pkt, CLI3_MAC, SRV_MAC, CLI3_IP, SRV_IP, 51003, MC_PORT, 3001, s2, blood_net.TCP_ACK, 4096, false, 0, tag2, 0, 2)
+        assert MockCtrl.push_rx(pkt, l2)
+        let l3 = build_client_tcp(mut pkt, CLI4_MAC, SRV_MAC, CLI4_IP, SRV_IP, 51004, MC_PORT, 4001, s3, blood_net.TCP_ACK, 4096, false, 0, tag3, 0, 2)
+        assert MockCtrl.push_rx(pkt, l3)
+        let _ = stack.poll()
+        MockCtrl.clear_tx()
+
+        for slot in 0..4u64 {
+            assert stack.rx_available(slot) == 2
+            assert stack.rx_peek(slot, 0) == (0xA0 + slot).to_u8()
+            assert stack.rx_peek(slot, 1) == (slot + 1).to_u8()
+        }
+
+        // 5th client SYN while all 4 slots Established -> dropped without disturbing 0..3.
+        let empty: [u8; 1] = [0u8; 1]
+        let syn5 = build_client_tcp(mut pkt, CLI5_MAC, SRV_MAC, CLI5_IP, SRV_IP, 51005, MC_PORT, 5000, 0, blood_net.TCP_SYN, 4096, true, 1440, empty, 0, 0)
+        assert MockCtrl.push_rx(pkt, syn5)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+        assert stack.stats.active_conns == 4
+
+        // Move slot 1 into TimeWait via active close, then verify 5th client immediately reclaims slot 1!
+        stack.close_conn(1)
+        let _ = stack.poll()
+        MockCtrl.clear_tx()
+        let fin_ack1 = build_client_tcp(mut pkt, CLI2_MAC, SRV_MAC, CLI2_IP, SRV_IP, 51002, MC_PORT, 2003, s1 + 1, blood_net.TCP_FIN | blood_net.TCP_ACK, 4096, false, 0, empty, 0, 0)
+        assert MockCtrl.push_rx(pkt, fin_ack1)
+        let _ = stack.poll()
+        assert stack.conn_state(1) == .TimeWait
+        MockCtrl.clear_tx()
+
+        let _ = do_handshake(mut stack, CLI5_MAC, CLI5_IP, 51005, 5000, 4096, 1440)
+        assert stack.conn_is_open(1)
+        assert stack.conn_peer_ip(1) == CLI5_IP
+        assert stack.take_accepted(1)
+        assert stack.stats.active_conns == 4
+    }
+}
+
+// ============================================================================
+// 6. Zero-Heap `@budget(max_heap_allocs: 0)` Full Stack Exchange
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_full_stack_exchange() -> u32 needs { blood_net.FrameDev, MockCtrl } {
+    let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+    let pkt: [u8; 1536] = [0u8; 1536]
+    let out: [u8; 1536] = [0u8; 1536]
+    let empty: [u8; 1] = [0u8; 1]
+
+    // 1. ARP Request -> Reply
+    let arp_l = blood_net.build_arp_request(mut pkt, CLI1_MAC, CLI1_IP, SRV_IP)
+    let _ = MockCtrl.push_rx(pkt, arp_l)
+    let _ = stack.poll()
+    let arp_rep_l = MockCtrl.pop_tx(mut out)
+
+    // 2. ICMP Echo Request -> Reply
+    let ping_data: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let icmp_l = build_client_icmp_echo(mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP, 42, 1, ping_data, 16)
+    let _ = MockCtrl.push_rx(pkt, icmp_l)
+    let _ = stack.poll()
+    let icmp_rep_l = MockCtrl.pop_tx(mut out)
+
+    // 3. DHCP DISCOVER -> OFFER -> REQUEST -> ACK
+    let disc_l = build_client_dhcp(
+        mut pkt, CLI1_MAC, blood_net.Ipv4Addr.ZERO, blood_net.Ipv4Addr.BROADCAST,
+        blood_net.MacAddr.BROADCAST, 0xCAFE_BABE, 0x8000, blood_net.Ipv4Addr.ZERO,
+        blood_net.DHCP_MSG_DISCOVER, false, blood_net.Ipv4Addr.ZERO, false, blood_net.Ipv4Addr.ZERO,
+    )
+    let _ = MockCtrl.push_rx(pkt, disc_l)
+    let _ = stack.poll()
+    let _ = MockCtrl.pop_tx(mut out)
+
+    let req_l = build_client_dhcp(
+        mut pkt, CLI1_MAC, blood_net.Ipv4Addr.ZERO, blood_net.Ipv4Addr.BROADCAST,
+        blood_net.MacAddr.BROADCAST, 0xCAFE_BABE, 0x8000, blood_net.Ipv4Addr.ZERO,
+        blood_net.DHCP_MSG_REQUEST, true, CLI1_IP, true, SRV_IP,
+    )
+    let _ = MockCtrl.push_rx(pkt, req_l)
+    let _ = stack.poll()
+    let _ = MockCtrl.pop_tx(mut out)
+
+    // 4. TCP Handshake + Echo + Graceful FIN Close
+    let syn_l = build_client_tcp(
+        mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+        60001, MC_PORT, 9000, 0, blood_net.TCP_SYN, 4096, true, 1440, empty, 0, 0,
+    )
+    let _ = MockCtrl.push_rx(pkt, syn_l)
+    let _ = stack.poll()
+    let sa_l = MockCtrl.pop_tx(mut out)
+    let srv_seq = blood_net.read_u32_be(out, 38)
+
+    let ack_l = build_client_tcp(
+        mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+        60001, MC_PORT, 9001, srv_seq.wrapping_add(1), blood_net.TCP_ACK, 4096, false, 0, ping_data, 0, 16,
+    )
+    let _ = MockCtrl.push_rx(pkt, ack_l)
+    let _ = stack.poll()
+    MockCtrl.clear_tx()
+
+    let app_buf: [u8; 32] = [0u8; 32]
+    let got = stack.rx_read(0, mut app_buf, 32)
+    let wrote = stack.tx_write(0, app_buf, got)
+    let _ = stack.poll()
+    let tcp_tx_l = MockCtrl.pop_tx(mut out)
+
+    stack.close_conn(0)
+    let fin_ack = build_client_tcp(
+        mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+        60001, MC_PORT, 9017, srv_seq.wrapping_add(17),
+        blood_net.TCP_ACK | blood_net.TCP_FIN, 4096, false, 0, empty, 0, 0,
+    )
+    let _ = MockCtrl.push_rx(pkt, fin_ack)
+    let _ = stack.poll()
+    MockCtrl.clear_tx()
+
+    arp_rep_l + icmp_rep_l + sa_l + got + wrote + tcp_tx_l + stack.stats.pings_replied + stack.stats.dhcp_leases
+}
+
+test "zero-heap @budget(max_heap_allocs: 0) across full ARP + ICMP + DHCP + TCP lifecycle" {
+    provide { MockFrameDev } {
+        let score = zero_alloc_full_stack_exchange()
+        assert score == (42 + 58 + 58 + 16 + 16 + 70 + 1 + 1)
+    }
+}
+
+// ============================================================================
+// 7. Fuzz / Malformed-Frame Torture Test (Zero Traps / Panics!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+test "malformed & seeded random frame torture test never traps or corrupts live connections" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        // Open one legitimate connection first to prove malformed frames never corrupt it!
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 55555, 123_456, 4096, 1440)
+        assert stack.conn_is_open(0)
+        assert stack.take_accepted(0)
+
+        let buf: [u8; 1536] = [0u8; 1536]
+
+        // A. Explicit boundary / adversarial frames:
+        // 1. Truncated sizes 0..=64 bytes filled with our MAC & IPv4 ethertype.
+        for sz in 0..=64u32 {
+            for i in 0..sz.to_u64() {
+                buf[i] = 0xFF
+            }
+            if sz >= 14 {
+                SRV_MAC.write_to(mut buf, 0)
+                CLI2_MAC.write_to(mut buf, 6)
+                blood_net.write_u16_be(mut buf, 12, blood_net.ETHERTYPE_IPV4)
+            }
+            let _ = MockCtrl.push_rx(buf, sz)
+            let _ = stack.poll()
+            MockCtrl.clear_tx()
+        }
+
+        // 2. Adversarial IPv4 IHL=0, IHL=4, IHL=15, total_len=0, total_len=65535, fragmented IPv4.
+        let bad_ihls: [u8; 5] = [0x40, 0x44, 0x4F, 0x65, 0x00]
+        for k in 0..5u64 {
+            for i in 0..64u64 { buf[i] = 0 }
+            blood_net.write_eth(mut buf, SRV_MAC, CLI2_MAC, blood_net.ETHERTYPE_IPV4)
+            buf[14] = bad_ihls[k]
+            blood_net.write_u16_be(mut buf, 16, 65535)
+            SRV_IP.write_to(mut buf, 30)
+            let _ = MockCtrl.push_rx(buf, 64)
+            let _ = stack.poll()
+            MockCtrl.clear_tx()
+        }
+
+        // 3. Valid IPv4 + valid TCP checksum with adversarial TCP options (olen == 0 infinite-loop attempt!).
+        for i in 0..80u64 { buf[i] = 0 }
+        blood_net.write_eth(mut buf, SRV_MAC, CLI2_MAC, blood_net.ETHERTYPE_IPV4)
+        blood_net.write_ipv4(mut buf, CLI2_IP, SRV_IP, blood_net.IP_PROTO_TCP, 1, 28)
+        blood_net.write_u16_be(mut buf, 34, 44444)
+        blood_net.write_u16_be(mut buf, 36, MC_PORT)
+        buf[46] = 0x70 // data_off = 28 bytes (8 bytes of options)
+        buf[47] = blood_net.TCP_SYN
+        buf[54] = 2    // MSS option kind
+        buf[55] = 0    // MALICIOUS olen == 0! Must break cleanly, never infinite-loop!
+        let bad_tcp_csum = blood_net.transport_checksum(CLI2_IP, SRV_IP, blood_net.IP_PROTO_TCP, buf, 34, 28)
+        blood_net.write_u16_be(mut buf, 50, bad_tcp_csum)
+        let _ = MockCtrl.push_rx(buf, 62)
+        let _ = stack.poll()
+        MockCtrl.clear_tx()
+
+        // 4. Valid IPv4 + UDP port 67 with truncated / malicious DHCP options (olen=255 past end).
+        for i in 0..300u64 { buf[i] = 0 }
+        buf[42] = 1
+        buf[43] = 1
+        buf[44] = 6
+        CLI3_MAC.write_to(mut buf, 42 + 28)
+        buf[42 + 236] = 0x63
+        buf[42 + 237] = 0x82
+        buf[42 + 238] = 0x53
+        buf[42 + 239] = 0x63
+        buf[42 + 240] = 53
+        buf[42 + 241] = 255 // claims 255 bytes when only 4 remain!
+        let bad_dhcp_l = blood_net.write_udp_packet(
+            mut buf, blood_net.MacAddr.BROADCAST, CLI3_MAC,
+            blood_net.Ipv4Addr.ZERO, blood_net.Ipv4Addr.BROADCAST,
+            9, 68, 67, 246,
+        )
+        let _ = MockCtrl.push_rx(buf, bad_dhcp_l)
+        let _ = stack.poll()
+        MockCtrl.clear_tx()
+
+        // B. 500 seeded pseudo-random frames (lengths 0..=1536), mixing real headers + random bytes!
+        let rng: u64 = 0xDEAD_BEEF_1234_5679
+        for iter in 0..500u64 {
+            let rlen = (xorshift64(mut rng) % 1537).to_u32()
+            for j in 0..rlen.to_u64() {
+                buf[j] = (xorshift64(mut rng) & 0xFF).to_u8()
+            }
+            // Half the frames pass Ethernet MAC/ethertype filters to stress deeper parsers!
+            if (iter & 1) == 0 && rlen >= 14 {
+                SRV_MAC.write_to(mut buf, 0)
+                let et = if (iter & 2) == 0 { blood_net.ETHERTYPE_IPV4 } else { blood_net.ETHERTYPE_ARP }
+                blood_net.write_u16_be(mut buf, 12, et)
+            }
+            let _ = MockCtrl.push_rx(buf, rlen)
+            let _ = stack.poll()
+            MockCtrl.clear_tx()
+        }
+
+        // Verify our live connection in slot 0 survived completely intact and still delivers data!
+        assert stack.conn_is_open(0)
+        let ok_msg: [u8; 4] = [0x4F, 0x4B, 0x21, 0x21]
+        let ok_l = build_client_tcp(
+            mut buf, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            55555, MC_PORT, 123_457, srv_nxt,
+            blood_net.TCP_ACK | blood_net.TCP_PSH, 4096, false, 0, ok_msg, 0, 4,
+        )
+        assert MockCtrl.push_rx(buf, ok_l)
+        let _ = stack.poll()
+        assert stack.rx_available(0) == 4
+        let out_msg: [u8; 4] = [0u8; 4]
+        assert stack.rx_read(0, mut out_msg, 4) == 4
+        assert out_msg[0] == 0x4F && out_msg[1] == 0x4B && out_msg[2] == 0x21 && out_msg[3] == 0x21
+    }
+}
+
+// ============================================================================
+// 8. Additional Edge-Case & Resilience Tests
+// ============================================================================
+
+test "TCP wrapping sequence comparisons across u32 wraparound boundaries" {
+    assert blood_net.seq_lt(0xFFFF_FFF0, 0x0000_0010)
+    assert blood_net.seq_le(0xFFFF_FFF0, 0x0000_0010)
+    assert blood_net.seq_gt(0x0000_0010, 0xFFFF_FFF0)
+    assert blood_net.seq_ge(0x0000_0010, 0xFFFF_FFF0)
+    assert !blood_net.seq_lt(500, 500)
+    assert blood_net.seq_le(500, 500)
+    assert blood_net.seq_ge(500, 500)
+    assert blood_net.seq_diff(0x0000_0010, 0xFFFF_FFF0) == 32
+}
+
+test "TCP piggybacked payload on 3rd handshake ACK, SYN timeout cleanup, and closed-port RST" {
+    provide { MockFrameDev } {
+        MockCtrl.set_now_ms(1000)
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let empty: [u8; 1] = [0u8; 1]
+
+        // 1. Closed port SYN receives stateless RST|ACK.
+        let closed_l = build_client_tcp(
+            mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            40001, 80, 100, 0, blood_net.TCP_SYN, 4096, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, closed_l)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let rl = MockCtrl.pop_tx(mut pkt)
+        let .Some(r_ip) = blood_net.parse_ipv4(pkt, rl.to_u64()) else { assert false; return }
+        let .Some(r_seg) = blood_net.parse_tcp(pkt, r_ip) else { assert false; return }
+        assert r_seg.flags == (blood_net.TCP_RST | blood_net.TCP_ACK)
+        assert r_seg.ack == 101
+
+        // 2. Half-open SYN retransmits SYN|ACK at TCP_RTO_INIT_MS (120ms) and expires cleanly after 10s!
+        let syn_l = build_client_tcp(
+            mut pkt, CLI2_MAC, SRV_MAC, CLI2_IP, SRV_IP,
+            40002, MC_PORT, 200, 0, blood_net.TCP_SYN, 4096, true, 1440, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, syn_l)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .SynReceived
+        MockCtrl.clear_tx()
+
+        MockCtrl.advance_ms(blood_net.TCP_RTO_INIT_MS.to_u64())
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1 // SYN+ACK retransmitted!
+        MockCtrl.clear_tx()
+
+        MockCtrl.advance_ms(blood_net.TCP_SYN_TIMEOUT_MS)
+        let _ = stack.poll()
+        assert stack.conn_state(0) == .Closed
+        assert !stack.take_closed(0) // never accepted, so no spurious close event!
+
+        // 3. Piggybacked data on the 3rd handshake ACK is delivered immediately!
+        let syn2_l = build_client_tcp(
+            mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            40003, MC_PORT, 300, 0, blood_net.TCP_SYN, 4096, true, 1440, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, syn2_l)
+        let _ = stack.poll()
+        let sa_l = MockCtrl.pop_tx(mut pkt)
+        let .Some(sa_ip) = blood_net.parse_ipv4(pkt, sa_l.to_u64()) else { assert false; return }
+        let .Some(sa_seg) = blood_net.parse_tcp(pkt, sa_ip) else { assert false; return }
+
+        let hello: [u8; 5] = [0x48, 0x45, 0x4C, 0x4C, 0x4F]
+        let ack_data_l = build_client_tcp(
+            mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            40003, MC_PORT, 301, sa_seg.seq.wrapping_add(1),
+            blood_net.TCP_ACK | blood_net.TCP_PSH, 4096, false, 0, hello, 0, 5,
+        )
+        assert MockCtrl.push_rx(pkt, ack_data_l)
+        let _ = stack.poll()
+        assert stack.conn_is_open(0)
+        assert stack.take_accepted(0)
+        assert stack.rx_available(0) == 5
+        let out5: [u8; 5] = [0u8; 5]
+        assert stack.rx_read(0, mut out5, 5) == 5
+        assert out5[0] == 0x48 && out5[4] == 0x4F
+    }
+}
+
+test "TCP handles FrameDev.send_tx transient failure and out-of-bounds slot calls safely" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+
+        // Out-of-bounds slot calls must never trap!
+        assert !stack.conn_is_open(99)
+        assert !stack.conn_peer_closed(99)
+        assert stack.conn_state(99) == .Closed
+        assert stack.conn_peer_ip(99) == blood_net.Ipv4Addr.ZERO
+        assert stack.conn_peer_port(99) == 0
+        assert !stack.take_accepted(99)
+        assert !stack.take_closed(99)
+        assert stack.rx_available(99) == 0
+        assert stack.rx_peek(99, 0) == 0
+        let scratch: [u8; 8] = [0u8; 8]
+        assert stack.rx_read(99, mut scratch, 8) == 0
+        assert stack.tx_free(99) == 0
+        assert stack.tx_write(99, scratch, 8) == 0
+        stack.close_conn(99)
+        stack.abort_conn(99)
+
+        // Transient Wi-Fi TX full (send_tx -> false) must NOT lose bytes or advance snd_nxt!
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 52001, 777, 4096, 1440)
+        let msg: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        assert stack.tx_write(0, msg, 12) == 12
+
+        MockCtrl.set_tx_fail(true)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 0
+        assert stack.conns[0].snd_nxt == srv_nxt // did NOT advance on failed send_tx!
+
+        MockCtrl.set_tx_fail(false)
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 1
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let tl = MockCtrl.pop_tx(mut pkt)
+        let .Some(ip) = blood_net.parse_ipv4(pkt, tl.to_u64()) else { assert false; return }
+        let .Some(seg) = blood_net.parse_tcp(pkt, ip) else { assert false; return }
+        assert seg.seq == srv_nxt && seg.payload_len == 12
+        for i in 0..12u64 {
+            assert pkt[seg.payload_off + i] == (i + 1).to_u8()
+        }
+    }
+}
+
+test "DHCPv4 client completes DORA handshake against DHCPv4 server and binds IP" {
+    provide { MockFrameDev } {
+        let client_stack = blood_net.NetStack.new(CLI1_MAC, SRV_IP, MC_PORT)
+        client_stack.enable_dhcp_client()
+        assert !client_stack.has_ip()
+        assert client_stack.dhcp_client.state == blood_net.DHCPC_DISCOVERING
+
+        let srv_dhcp = blood_net.DhcpServer.new(SRV_IP)
+        let srv_arp = blood_net.ArpTable.new()
+        let frame: [u8; 1536] = [0u8; 1536]
+        let reply: [u8; 1536] = [0u8; 1536]
+
+        // 1. Client emits DHCPDISCOVER
+        let _ = client_stack.poll()
+        let disc_len = MockCtrl.pop_tx(mut frame)
+        assert disc_len >= 42 + 240
+        let .Some(dip) = blood_net.parse_ipv4(frame, disc_len.to_u64()) else { assert false; return }
+        let .Some(dudp) = blood_net.parse_udp(frame, dip) else { assert false; return }
+        assert dudp.src_port == 68 && dudp.dst_port == 67
+
+        // 2. Server builds DHCPOFFER -> inject into client -> client emits DHCPREQUEST
+        let off_len = blood_net.handle_dhcp(mut srv_dhcp, mut srv_arp, SRV_MAC, dip, dudp, frame, mut reply, 10, 100)
+        assert off_len >= 42 + 240
+        MockCtrl.push_rx(reply, off_len)
+        let _ = client_stack.poll()
+        assert client_stack.dhcp_client.state == blood_net.DHCPC_REQUESTING
+        let req_len = MockCtrl.pop_tx(mut frame)
+        assert req_len >= 42 + 240
+
+        // 3. Server builds DHCPACK -> inject into client -> client binds IP & emits Gratuitous ARP!
+        let .Some(rip) = blood_net.parse_ipv4(frame, req_len.to_u64()) else { assert false; return }
+        let .Some(rudp) = blood_net.parse_udp(frame, rip) else { assert false; return }
+        let ack_len = blood_net.handle_dhcp(mut srv_dhcp, mut srv_arp, SRV_MAC, rip, rudp, frame, mut reply, 11, 150)
+        assert ack_len >= 42 + 240
+        MockCtrl.push_rx(reply, ack_len)
+        let _ = client_stack.poll()
+        assert client_stack.has_ip()
+        assert client_stack.ip_addr() == blood_net.Ipv4Addr.new(192, 168, 4, 2)
+        assert client_stack.dhcp_client.state == blood_net.DHCPC_BOUND
+
+        // Gratuitous ARP emitted on bind!
+        let garp_len = MockCtrl.pop_tx(mut frame)
+        assert garp_len == 42
+    }
+}
+
+test "TCP 8KB TX window flushes 6 MSS segments in a single poll burst and tracks has_pending_tx" {
+    provide { MockFrameDev } {
+        let stack = blood_net.NetStack.new(SRV_MAC, SRV_IP, MC_PORT)
+        let cli_isn: u32 = 90_000
+        let srv_nxt = do_handshake(mut stack, CLI1_MAC, CLI1_IP, 53001, cli_isn, 32768, 1440)
+        assert !stack.has_pending_tx()
+        assert stack.tx_free(0) == 8192
+
+        let payload: [u8; 8192] = [0u8; 8192]
+        for i in 0..8192u64 {
+            payload[i] = ((i * 29 + 7) & 0xFF).to_u8()
+        }
+        assert stack.tx_write(0, payload, 8192) == 8192
+        assert stack.tx_free(0) == 0
+        assert stack.has_pending_tx()
+
+        // Single poll() must flush all 8,192 bytes in 6 MSS segments (5 * 1440 + 992)!
+        let _ = stack.poll()
+        assert MockCtrl.tx_count() == 6
+
+        let pkt: [u8; 1536] = [0u8; 1536]
+        let received: u64 = 0
+        let expected_seq = srv_nxt
+        while MockCtrl.tx_count() > 0 {
+            let tl = MockCtrl.pop_tx(mut pkt)
+            let .Some(ip) = blood_net.parse_ipv4(pkt, tl.to_u64()) else { assert false; return }
+            let .Some(seg) = blood_net.parse_tcp(pkt, ip) else { assert false; return }
+            assert seg.seq == expected_seq
+            assert seg.payload_len > 0
+            for k in 0..seg.payload_len.to_u64() {
+                assert pkt[seg.payload_off + k] == payload[received + k]
+            }
+            received += seg.payload_len.to_u64()
+            expected_seq = expected_seq.wrapping_add(seg.payload_len)
+        }
+        assert received == 8192
+
+        // Cumulative ACK frees the full 8 KB ring and clears has_pending_tx().
+        let empty: [u8; 1] = [0u8; 1]
+        let ack_l = build_client_tcp(
+            mut pkt, CLI1_MAC, SRV_MAC, CLI1_IP, SRV_IP,
+            53001, MC_PORT, cli_isn + 1, expected_seq,
+            blood_net.TCP_ACK, 32768, false, 0, empty, 0, 0,
+        )
+        assert MockCtrl.push_rx(pkt, ack_l)
+        let _ = stack.poll()
+        assert stack.tx_free(0) == 8192
+        assert !stack.has_pending_tx()
+    }
+}

@@ -2,10 +2,12 @@ Workspace {
     members: [
         "pac/esp32c6"
         "hal/esp_hal"
+        "net/blood_net"
         "examples/blinky"
         "examples/iram_hot_cold"
         "examples/linear_dma_sensor"
         "examples/blood_liquid"
+        "examples/wifi_echo"
         "bench/blood_bench"
     ]
 }

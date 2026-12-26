@@ -1,0 +1,885 @@
+namespace blood_net
+
+// UDP header helpers and RFC 2131 DHCPv4 Server (UDP port 67 -> 68, 16-client pool).
+
+pub const DHCP_SERVER_PORT: u16 = 67
+pub const DHCP_CLIENT_PORT: u16 = 68
+pub const DHCP_MAX_LEASES: u64 = 16
+pub const DHCP_POOL_START: u8 = 2
+pub const DHCP_LEASE_TIME_SECS: u32 = 3600
+pub const DHCP_LEASE_TIME_MS: u64 = 3_600_000
+pub const DHCP_OFFER_HOLD_MS: u64 = 60_000
+
+pub const DHCP_MSG_DISCOVER: u8 = 1
+pub const DHCP_MSG_OFFER: u8 = 2
+pub const DHCP_MSG_REQUEST: u8 = 3
+pub const DHCP_MSG_DECLINE: u8 = 4
+pub const DHCP_MSG_ACK: u8 = 5
+pub const DHCP_MSG_NAK: u8 = 6
+pub const DHCP_MSG_RELEASE: u8 = 7
+
+priv const DHCP_FIXED_LEN: u64 = 240
+priv const DHCP_MIN_REPLY_LEN: u64 = 300
+
+/// Parsed 8-byte UDP header.
+@derive(Copy, Eq)
+pub struct UdpHeader {
+    pub src_port: u16
+    pub dst_port: u16
+    pub length: u16
+    pub checksum: u16
+}
+
+/// Parse & validate a UDP header inside an already-validated IPv4 Ethernet frame.
+pub fn parse_udp(frame: [u8], ip: Ipv4Header) -> Option<UdpHeader> {
+    if ip.total_len < ip.ihl_bytes + UDP_HDR_LEN {
+        return .None
+    }
+    let udp_off: u64 = ETH_HDR_LEN + ip.ihl_bytes
+    let ip_payload_len: u64 = ip.total_len - ip.ihl_bytes
+    if udp_off > frame.len() || ip_payload_len > frame.len() - udp_off {
+        return .None
+    }
+    let src_port = read_u16_be(frame, udp_off)
+    let dst_port = read_u16_be(frame, udp_off + 2)
+    let length = read_u16_be(frame, udp_off + 4)
+    let checksum = read_u16_be(frame, udp_off + 6)
+    let udp_len = length.to_u64()
+    if udp_len < UDP_HDR_LEN || udp_len > ip_payload_len {
+        return .None
+    }
+    // IPv4 UDP checksum of 0 means "not computed"; if non-zero, verify it.
+    if checksum != 0 {
+        if transport_checksum(ip.src, ip.dst, IP_PROTO_UDP, frame, udp_off, udp_len) != 0 {
+            return .None
+        }
+    }
+    .Some(UdpHeader { src_port, dst_port, length, checksum })
+}
+
+/// Wrap UDP payload already written at `tx[42..42+payload_len]` with Ethernet + IPv4 + UDP headers.
+/// Returns total Ethernet frame length (`42 + payload_len`).
+@overflow(wrap)
+pub fn write_udp_packet(
+    mut tx: [u8],
+    dst_mac: MacAddr,
+    src_mac: MacAddr,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    payload_len: u16,
+) -> u32
+    requires tx.len() >= 42 + payload_len.to_u64() && payload_len <= 1472
+{
+    let udp_len: u16 = 8u16 + payload_len
+    write_eth(mut tx, dst_mac, src_mac, ETHERTYPE_IPV4)
+    write_ipv4(mut tx, src_ip, dst_ip, IP_PROTO_UDP, ip_id, udp_len)
+    write_u16_be(mut tx, 34, src_port)
+    write_u16_be(mut tx, 36, dst_port)
+    write_u16_be(mut tx, 38, udp_len)
+    write_u16_be(mut tx, 40, 0)
+    let csum = udp_tx_checksum(src_ip, dst_ip, tx, 34, udp_len.to_u64())
+    write_u16_be(mut tx, 40, csum)
+    42u32 + payload_len.to_u32()
+}
+
+/// Single DHCPv4 lease slot (slot `i` maps to `<subnet>.<2 + i>`).
+@derive(Copy, Eq)
+pub struct DhcpLease {
+    pub mac: MacAddr
+    pub expires_ms: u64
+    pub active: bool
+    pub confirmed: bool
+}
+
+@inline
+pub fn DhcpLease.empty() -> DhcpLease {
+    DhcpLease {
+        mac: MacAddr.ZERO,
+        expires_ms: 0,
+        active: false,
+        confirmed: false,
+    }
+}
+
+/// Fixed 16-lease DHCPv4 server (assigns `<server_ip[0..3]>.2` .. `.17`).
+pub struct DhcpServer {
+    pub server_ip: Ipv4Addr
+    pub leases_active: u32
+    pub leases: [DhcpLease; 16]
+}
+
+pub fn DhcpServer.new(server_ip: Ipv4Addr) -> DhcpServer {
+    DhcpServer {
+        server_ip,
+        leases_active: 0,
+        leases: [DhcpLease.empty(); 16],
+    }
+}
+
+@inline @overflow(wrap)
+pub fn DhcpServer.slot_ip(s: DhcpServer, slot: u64) -> Ipv4Addr
+    requires slot < DHCP_MAX_LEASES
+{
+    Ipv4Addr.new(
+        s.server_ip.b[0],
+        s.server_ip.b[1],
+        s.server_ip.b[2],
+        DHCP_POOL_START + slot.to_u8(),
+    )
+}
+
+priv fn DhcpServer.ip_to_slot(s: DhcpServer, ip: Ipv4Addr) -> Option<u64> {
+    if ip.b[0] != s.server_ip.b[0]
+        || ip.b[1] != s.server_ip.b[1]
+        || ip.b[2] != s.server_ip.b[2]
+    {
+        return .None
+    }
+    let last = ip.b[3]
+    if last < DHCP_POOL_START || last >= DHCP_POOL_START + DHCP_MAX_LEASES.to_u8() {
+        return .None
+    }
+    .Some((last - DHCP_POOL_START).to_u64())
+}
+
+priv fn DhcpServer.expire_and_recount(mut s: DhcpServer, now_ms: u64) -> () {
+    let count: u32 = 0
+    for i in 0..DHCP_MAX_LEASES {
+        if s.leases[i].active && now_ms >= s.leases[i].expires_ms {
+            s.leases[i] = DhcpLease.empty()
+        }
+        if s.leases[i].active && s.leases[i].confirmed {
+            count += 1
+        }
+    }
+    s.leases_active = count
+}
+
+priv fn DhcpServer.find_mac_slot(s: DhcpServer, mac: MacAddr) -> Option<u64> {
+    for i in 0..DHCP_MAX_LEASES {
+        if s.leases[i].active && s.leases[i].mac == mac {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn DhcpServer.alloc_slot(
+    mut s: DhcpServer,
+    mac: MacAddr,
+    req_ip: Ipv4Addr,
+    has_req_ip: bool,
+) -> Option<u64> {
+    if s.find_mac_slot(mac) is .Some(existing) {
+        return .Some(existing)
+    }
+    if has_req_ip {
+        if s.ip_to_slot(req_ip) is .Some(req_slot) {
+            if !s.leases[req_slot].active {
+                return .Some(req_slot)
+            }
+        }
+    }
+    let unconf_idx: u64 = DHCP_MAX_LEASES
+    let oldest_unconf_ms: u64 = std.u64.MAX
+    for i in 0..DHCP_MAX_LEASES {
+        if !s.leases[i].active {
+            return .Some(i)
+        }
+        if !s.leases[i].confirmed && s.leases[i].expires_ms < oldest_unconf_ms {
+            oldest_unconf_ms = s.leases[i].expires_ms
+            unconf_idx = i
+        }
+    }
+    if unconf_idx < DHCP_MAX_LEASES {
+        return .Some(unconf_idx)
+    }
+    .None
+}
+
+/// Build a DHCPv4 reply (OFFER / ACK / NAK) into `tx` and return total Ethernet frame length.
+@overflow(wrap)
+priv fn build_dhcp_reply(
+    mut tx: [u8],
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    ip_id: u16,
+    reply_type: u8,
+    xid: u32,
+    flags: u16,
+    ciaddr: Ipv4Addr,
+    yiaddr: Ipv4Addr,
+    client_mac: MacAddr,
+) -> u32 {
+    if tx.len() < 42 + DHCP_MIN_REPLY_LEN {
+        return 0
+    }
+    let base: u64 = 42
+    for i in 0..DHCP_MIN_REPLY_LEN {
+        tx[base + i] = 0
+    }
+
+    tx[base] = 2      // op = BOOTREPLY
+    tx[base + 1] = 1  // htype = Ethernet
+    tx[base + 2] = 6  // hlen = 6
+    tx[base + 3] = 0  // hops = 0
+    write_u32_be(mut tx, base + 4, xid)
+    write_u16_be(mut tx, base + 8, 0)
+    write_u16_be(mut tx, base + 10, flags)
+
+    if reply_type == DHCP_MSG_ACK && !ciaddr.is_zero() {
+        ciaddr.write_to(mut tx, base + 12)
+    }
+    if reply_type != DHCP_MSG_NAK {
+        yiaddr.write_to(mut tx, base + 16)
+        our_ip.write_to(mut tx, base + 20)
+    }
+    client_mac.write_to(mut tx, base + 28)
+
+    // DHCP Magic Cookie: 99.130.83.99
+    tx[base + 236] = 0x63
+    tx[base + 237] = 0x82
+    tx[base + 238] = 0x53
+    tx[base + 239] = 0x63
+
+    let p: u64 = base + 240
+    // Option 53: DHCP Message Type
+    tx[p] = 53
+    tx[p + 1] = 1
+    tx[p + 2] = reply_type
+    p += 3
+
+    // Option 54: Server Identifier
+    tx[p] = 54
+    tx[p + 1] = 4
+    our_ip.write_to(mut tx, p + 2)
+    p += 6
+
+    if reply_type == DHCP_MSG_OFFER || reply_type == DHCP_MSG_ACK {
+        // Option 51: Lease Time (3600s)
+        tx[p] = 51
+        tx[p + 1] = 4
+        write_u32_be(mut tx, p + 2, DHCP_LEASE_TIME_SECS)
+        p += 6
+
+        // Option 1: Subnet Mask (255.255.255.0)
+        tx[p] = 1
+        tx[p + 1] = 4
+        tx[p + 2] = 255
+        tx[p + 3] = 255
+        tx[p + 4] = 255
+        tx[p + 5] = 0
+        p += 6
+
+        // Option 3: Router
+        tx[p] = 3
+        tx[p + 1] = 4
+        our_ip.write_to(mut tx, p + 2)
+        p += 6
+
+        // Option 6: DNS Server
+        tx[p] = 6
+        tx[p + 1] = 4
+        our_ip.write_to(mut tx, p + 2)
+        p += 6
+    }
+
+    // Option 255: End
+    tx[p] = 255
+    p += 1
+
+    let dhcp_len: u64 = if p - base < DHCP_MIN_REPLY_LEN {
+        DHCP_MIN_REPLY_LEN
+    } else {
+        p - base
+    }
+
+    let use_bcast = reply_type == DHCP_MSG_NAK
+        || (flags & 0x8000) != 0
+        || ciaddr.is_zero()
+    let dst_mac = if use_bcast { MacAddr.BROADCAST } else { client_mac }
+    let dst_ip = if use_bcast { Ipv4Addr.BROADCAST } else { ciaddr }
+
+    write_udp_packet(
+        mut tx,
+        dst_mac,
+        our_mac,
+        our_ip,
+        dst_ip,
+        ip_id,
+        DHCP_SERVER_PORT,
+        DHCP_CLIENT_PORT,
+        dhcp_len.to_u16(),
+    )
+}
+
+/// Process an incoming UDP packet addressed to DHCP port 67.
+/// Updates DHCP lease state (and ARP cache on ACK) and writes any reply frame into `tx`.
+/// Returns reply Ethernet frame length, or `0` if no reply should be transmitted.
+@overflow(wrap)
+pub fn handle_dhcp(
+    mut dhcp: DhcpServer,
+    mut arp: ArpTable,
+    our_mac: MacAddr,
+    ip: Ipv4Header,
+    udp: UdpHeader,
+    rx: [u8],
+    mut tx: [u8],
+    ip_id: u16,
+    now_ms: u64,
+) -> u32 {
+    if udp.dst_port != DHCP_SERVER_PORT {
+        return 0
+    }
+    let payload_off: u64 = ETH_HDR_LEN + ip.ihl_bytes + UDP_HDR_LEN
+    let payload_len: u64 = udp.length.to_u64() - UDP_HDR_LEN
+    if payload_len < DHCP_FIXED_LEN {
+        return 0
+    }
+    if payload_off > rx.len() || payload_len > rx.len() - payload_off {
+        return 0
+    }
+
+    // Validate BOOTP request header & DHCP magic cookie.
+    if rx[payload_off] != 1 || rx[payload_off + 1] != 1 || rx[payload_off + 2] != 6 {
+        return 0
+    }
+    if rx[payload_off + 236] != 0x63
+        || rx[payload_off + 237] != 0x82
+        || rx[payload_off + 238] != 0x53
+        || rx[payload_off + 239] != 0x63
+    {
+        return 0
+    }
+
+    let xid = read_u32_be(rx, payload_off + 4)
+    let flags = read_u16_be(rx, payload_off + 10)
+    let ciaddr = Ipv4Addr.read_from(rx, payload_off + 12)
+    let client_mac = MacAddr.read_from(rx, payload_off + 28)
+    if client_mac.is_zero() || client_mac.is_multicast() {
+        return 0
+    }
+
+    // Parse TLV options safely.
+    let msg_type: u8 = 0
+    let req_ip = Ipv4Addr.ZERO
+    let has_req_ip = false
+    let srv_id = Ipv4Addr.ZERO
+    let has_srv_id = false
+
+    let opt_pos: u64 = payload_off + DHCP_FIXED_LEN
+    let opt_end: u64 = payload_off + payload_len
+    while opt_pos < opt_end {
+        let code = rx[opt_pos]
+        if code == 0 {
+            opt_pos += 1
+            continue
+        }
+        if code == 255 {
+            break
+        }
+        if opt_pos + 2 > opt_end {
+            break
+        }
+        let olen = rx[opt_pos + 1].to_u64()
+        if opt_pos + 2 + olen > opt_end {
+            break
+        }
+        if code == 53 && olen == 1 {
+            msg_type = rx[opt_pos + 2]
+        } else if code == 50 && olen == 4 {
+            req_ip = Ipv4Addr.read_from(rx, opt_pos + 2)
+            has_req_ip = true
+        } else if code == 54 && olen == 4 {
+            srv_id = Ipv4Addr.read_from(rx, opt_pos + 2)
+            has_srv_id = true
+        }
+        opt_pos += 2 + olen
+    }
+
+    dhcp.expire_and_recount(now_ms)
+
+    if msg_type == DHCP_MSG_DISCOVER {
+        let .Some(slot) = dhcp.alloc_slot(client_mac, req_ip, has_req_ip) else {
+            return 0
+        }
+        let already_confirmed = dhcp.leases[slot].active
+            && dhcp.leases[slot].confirmed
+            && dhcp.leases[slot].mac == client_mac
+        dhcp.leases[slot] = DhcpLease {
+            mac: client_mac,
+            expires_ms: now_ms + if already_confirmed { DHCP_LEASE_TIME_MS } else { DHCP_OFFER_HOLD_MS },
+            active: true,
+            confirmed: already_confirmed,
+        }
+        dhcp.expire_and_recount(now_ms)
+        let assigned = dhcp.slot_ip(slot)
+        return build_dhcp_reply(
+            mut tx,
+            our_mac,
+            dhcp.server_ip,
+            ip_id,
+            DHCP_MSG_OFFER,
+            xid,
+            flags,
+            Ipv4Addr.ZERO,
+            assigned,
+            client_mac,
+        )
+    }
+
+    if msg_type == DHCP_MSG_REQUEST {
+        if has_srv_id && srv_id != dhcp.server_ip {
+            return 0
+        }
+        // Determine what IP the client is asking to bind/renew.
+        let target_ip = if has_req_ip { req_ip } else { ciaddr }
+        let has_target = has_req_ip || !ciaddr.is_zero()
+
+        if has_target {
+            if dhcp.ip_to_slot(target_ip) is .Some(slot) {
+                // Ensure not held by a different client.
+                if dhcp.leases[slot].active && dhcp.leases[slot].mac != client_mac {
+                    return build_dhcp_reply(
+                        mut tx,
+                        our_mac,
+                        dhcp.server_ip,
+                        ip_id,
+                        DHCP_MSG_NAK,
+                        xid,
+                        flags,
+                        Ipv4Addr.ZERO,
+                        Ipv4Addr.ZERO,
+                        client_mac,
+                    )
+                }
+                // If this MAC previously had another slot, free it so MAC has one canonical IP.
+                if dhcp.find_mac_slot(client_mac) is .Some(old_slot) {
+                    if old_slot != slot {
+                        dhcp.leases[old_slot] = DhcpLease.empty()
+                    }
+                }
+                dhcp.leases[slot] = DhcpLease {
+                    mac: client_mac,
+                    expires_ms: now_ms + DHCP_LEASE_TIME_MS,
+                    active: true,
+                    confirmed: true,
+                }
+                dhcp.expire_and_recount(now_ms)
+                let assigned = dhcp.slot_ip(slot)
+                arp.learn(assigned, client_mac, now_ms)
+                return build_dhcp_reply(
+                    mut tx,
+                    our_mac,
+                    dhcp.server_ip,
+                    ip_id,
+                    DHCP_MSG_ACK,
+                    xid,
+                    flags,
+                    ciaddr,
+                    assigned,
+                    client_mac,
+                )
+            } else {
+                // Client asked for an IP outside our subnet/pool -> NAK so it restarts DISCOVER.
+                return build_dhcp_reply(
+                    mut tx,
+                    our_mac,
+                    dhcp.server_ip,
+                    ip_id,
+                    DHCP_MSG_NAK,
+                    xid,
+                    flags,
+                    Ipv4Addr.ZERO,
+                    Ipv4Addr.ZERO,
+                    client_mac,
+                )
+            }
+        }
+
+        // No requested IP and ciaddr == 0: fall back to existing/new allocation.
+        let .Some(slot) = dhcp.alloc_slot(client_mac, Ipv4Addr.ZERO, false) else {
+            return 0
+        }
+        dhcp.leases[slot] = DhcpLease {
+            mac: client_mac,
+            expires_ms: now_ms + DHCP_LEASE_TIME_MS,
+            active: true,
+            confirmed: true,
+        }
+        dhcp.expire_and_recount(now_ms)
+        let assigned = dhcp.slot_ip(slot)
+        arp.learn(assigned, client_mac, now_ms)
+        return build_dhcp_reply(
+            mut tx,
+            our_mac,
+            dhcp.server_ip,
+            ip_id,
+            DHCP_MSG_ACK,
+            xid,
+            flags,
+            ciaddr,
+            assigned,
+            client_mac,
+        )
+    }
+
+    if msg_type == DHCP_MSG_RELEASE {
+        if dhcp.find_mac_slot(client_mac) is .Some(slot) {
+            dhcp.leases[slot] = DhcpLease.empty()
+            dhcp.expire_and_recount(now_ms)
+        }
+        return 0
+    }
+
+    0
+}
+
+// ============================================================================
+// Pure-Blood RFC 2131 DHCPv4 Client (for Home Wi-Fi STA Mode, 0 unsafe, 0 heap)
+// ============================================================================
+
+pub const DHCPC_IDLE: u8 = 0
+pub const DHCPC_DISCOVERING: u8 = 1
+pub const DHCPC_REQUESTING: u8 = 2
+pub const DHCPC_BOUND: u8 = 3
+
+/// Zero-heap DHCPv4 client state machine (DISCOVER -> OFFER -> REQUEST -> ACK).
+@derive(Copy, Eq)
+pub struct DhcpClient {
+    pub enabled: bool
+    pub state: u8
+    pub xid: u32
+    pub offered_ip: Ipv4Addr
+    pub server_ip: Ipv4Addr
+    pub subnet_mask: Ipv4Addr
+    pub gateway_ip: Ipv4Addr
+    pub lease_secs: u32
+    pub next_tx_ms: u64
+    pub bound_ms: u64
+}
+
+pub fn DhcpClient.disabled() -> DhcpClient {
+    DhcpClient {
+        enabled: false,
+        state: DHCPC_IDLE,
+        xid: 0,
+        offered_ip: Ipv4Addr.ZERO,
+        server_ip: Ipv4Addr.ZERO,
+        subnet_mask: Ipv4Addr.ZERO,
+        gateway_ip: Ipv4Addr.ZERO,
+        lease_secs: 0,
+        next_tx_ms: 0,
+        bound_ms: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn DhcpClient.start(mac: MacAddr) -> DhcpClient {
+    let xid: u32 = ((mac.b[2].to_u32() << 24)
+        | (mac.b[3].to_u32() << 16)
+        | (mac.b[4].to_u32() << 8)
+        | mac.b[5].to_u32()) ^ 0xB100_DC4Fu32
+    DhcpClient {
+        enabled: true,
+        state: DHCPC_DISCOVERING,
+        xid: if xid == 0 { 0xB100_0001u32 } else { xid },
+        offered_ip: Ipv4Addr.ZERO,
+        server_ip: Ipv4Addr.ZERO,
+        subnet_mask: Ipv4Addr.ZERO,
+        gateway_ip: Ipv4Addr.ZERO,
+        lease_secs: 0,
+        next_tx_ms: 0,
+        bound_ms: 0,
+    }
+}
+
+/// Build a DHCPv4 client request (`DHCPDISCOVER` or `DHCPREQUEST`) broadcast frame into `tx`.
+@overflow(wrap)
+priv fn build_dhcp_client_msg(
+    mut tx: [u8],
+    our_mac: MacAddr,
+    ip_id: u16,
+    msg_type: u8,
+    xid: u32,
+    req_ip: Ipv4Addr,
+    srv_ip: Ipv4Addr,
+) -> u32 {
+    if tx.len() < 42 + DHCP_MIN_REPLY_LEN {
+        return 0
+    }
+    let base: u64 = 42
+    for i in 0..DHCP_MIN_REPLY_LEN {
+        tx[base + i] = 0
+    }
+
+    tx[base] = 1      // op = BOOTREQUEST
+    tx[base + 1] = 1  // htype = Ethernet
+    tx[base + 2] = 6  // hlen = 6
+    tx[base + 3] = 0  // hops = 0
+    write_u32_be(mut tx, base + 4, xid)
+    write_u16_be(mut tx, base + 8, 0)
+    write_u16_be(mut tx, base + 10, 0x8000u16) // Broadcast flag so router broadcasts OFFER/ACK
+    our_mac.write_to(mut tx, base + 28)
+
+    // DHCP Magic Cookie: 99.130.83.99
+    tx[base + 236] = 0x63
+    tx[base + 237] = 0x82
+    tx[base + 238] = 0x53
+    tx[base + 239] = 0x63
+
+    let p: u64 = base + 240
+    // Option 53: DHCP Message Type
+    tx[p] = 53
+    tx[p + 1] = 1
+    tx[p + 2] = msg_type
+    p += 3
+
+    // Option 61: Client Identifier (type 1 = Ethernet + MAC)
+    tx[p] = 61
+    tx[p + 1] = 7
+    tx[p + 2] = 1
+    our_mac.write_to(mut tx, p + 3)
+    p += 9
+
+    if msg_type == DHCP_MSG_REQUEST && !req_ip.is_zero() {
+        // Option 50: Requested IP Address
+        tx[p] = 50
+        tx[p + 1] = 4
+        req_ip.write_to(mut tx, p + 2)
+        p += 6
+        if !srv_ip.is_zero() {
+            // Option 54: Server Identifier
+            tx[p] = 54
+            tx[p + 1] = 4
+            srv_ip.write_to(mut tx, p + 2)
+            p += 6
+        }
+    }
+
+    // Option 12: Hostname ("blood-esp")
+    let host: [u8; 9] = [98, 108, 111, 111, 100, 45, 101, 115, 112]
+    tx[p] = 12
+    tx[p + 1] = 9
+    for i in 0..9u64 {
+        tx[p + 2 + i] = host[i]
+    }
+    p += 11
+
+    // Option 55: Parameter Request List (Subnet Mask, Router, DNS)
+    tx[p] = 55
+    tx[p + 1] = 3
+    tx[p + 2] = 1
+    tx[p + 3] = 3
+    tx[p + 4] = 6
+    p += 5
+
+    // Option 255: End
+    tx[p] = 255
+    p += 1
+
+    let dhcp_len: u64 = if p - base < DHCP_MIN_REPLY_LEN {
+        DHCP_MIN_REPLY_LEN
+    } else {
+        p - base
+    }
+
+    write_udp_packet(
+        mut tx,
+        MacAddr.BROADCAST,
+        our_mac,
+        Ipv4Addr.ZERO,
+        Ipv4Addr.BROADCAST,
+        ip_id,
+        DHCP_CLIENT_PORT,
+        DHCP_SERVER_PORT,
+        dhcp_len.to_u16(),
+    )
+}
+
+/// Drive periodic DHCPDISCOVER / DHCPREQUEST retransmits and lease renewal.
+@overflow(wrap)
+pub fn dhcp_client_poll(
+    mut cli: DhcpClient,
+    our_mac: MacAddr,
+    mut tx: [u8],
+    ip_id: u16,
+    now_ms: u64,
+) -> u32 {
+    if !cli.enabled {
+        return 0
+    }
+    if cli.state == DHCPC_DISCOVERING && now_ms >= cli.next_tx_ms {
+        cli.next_tx_ms = now_ms + 1500
+        return build_dhcp_client_msg(
+            mut tx,
+            our_mac,
+            ip_id,
+            DHCP_MSG_DISCOVER,
+            cli.xid,
+            Ipv4Addr.ZERO,
+            Ipv4Addr.ZERO,
+        )
+    }
+    if cli.state == DHCPC_REQUESTING && now_ms >= cli.next_tx_ms {
+        cli.next_tx_ms = now_ms + 1500
+        return build_dhcp_client_msg(
+            mut tx,
+            our_mac,
+            ip_id,
+            DHCP_MSG_REQUEST,
+            cli.xid,
+            cli.offered_ip,
+            cli.server_ip,
+        )
+    }
+    if cli.state == DHCPC_BOUND && cli.lease_secs >= 120 {
+        let renew_ms = (cli.lease_secs.to_u64() / 2) * 1000
+        if now_ms >= cli.bound_ms + renew_ms && now_ms >= cli.next_tx_ms {
+            cli.next_tx_ms = now_ms + 5000
+            return build_dhcp_client_msg(
+                mut tx,
+                our_mac,
+                ip_id,
+                DHCP_MSG_REQUEST,
+                cli.xid,
+                cli.offered_ip,
+                cli.server_ip,
+            )
+        }
+    }
+    0
+}
+
+/// Process an incoming DHCPv4 server reply (OFFER / ACK / NAK) on UDP port 68.
+/// Returns outgoing frame length (`DHCPREQUEST` on OFFER, or Gratuitous ARP on ACK).
+@overflow(wrap)
+pub fn handle_dhcp_client(
+    mut cli: DhcpClient,
+    mut our_ip: Ipv4Addr,
+    mut arp: ArpTable,
+    our_mac: MacAddr,
+    eth: EthHeader,
+    ip: Ipv4Header,
+    udp: UdpHeader,
+    rx: [u8],
+    mut tx: [u8],
+    ip_id: u16,
+    now_ms: u64,
+) -> u32 {
+    if !cli.enabled || udp.dst_port != DHCP_CLIENT_PORT {
+        return 0
+    }
+    let payload_off: u64 = ETH_HDR_LEN + ip.ihl_bytes + UDP_HDR_LEN
+    let payload_len: u64 = udp.length.to_u64() - UDP_HDR_LEN
+    if payload_len < DHCP_FIXED_LEN {
+        return 0
+    }
+    if payload_off > rx.len() || payload_len > rx.len() - payload_off {
+        return 0
+    }
+    // Validate BOOTREPLY + Ethernet + magic cookie + our XID + our MAC
+    if rx[payload_off] != 2 || rx[payload_off + 1] != 1 || rx[payload_off + 2] != 6 {
+        return 0
+    }
+    if rx[payload_off + 236] != 0x63
+        || rx[payload_off + 237] != 0x82
+        || rx[payload_off + 238] != 0x53
+        || rx[payload_off + 239] != 0x63
+    {
+        return 0
+    }
+    let xid = read_u32_be(rx, payload_off + 4)
+    if xid != cli.xid {
+        return 0
+    }
+    let chaddr = MacAddr.read_from(rx, payload_off + 28)
+    if chaddr != our_mac {
+        return 0
+    }
+    let yiaddr = Ipv4Addr.read_from(rx, payload_off + 16)
+    let siaddr = Ipv4Addr.read_from(rx, payload_off + 20)
+
+    let msg_type: u8 = 0
+    let srv_id = if !siaddr.is_zero() { siaddr } else { ip.src }
+    let mask = Ipv4Addr.new(255, 255, 255, 0)
+    let gw = ip.src
+    let lease_secs: u32 = 3600
+
+    let opt_pos: u64 = payload_off + DHCP_FIXED_LEN
+    let opt_end: u64 = payload_off + payload_len
+    while opt_pos < opt_end {
+        let code = rx[opt_pos]
+        if code == 0 {
+            opt_pos += 1
+            continue
+        }
+        if code == 255 {
+            break
+        }
+        if opt_pos + 2 > opt_end {
+            break
+        }
+        let olen = rx[opt_pos + 1].to_u64()
+        if opt_pos + 2 + olen > opt_end {
+            break
+        }
+        if code == 53 && olen == 1 {
+            msg_type = rx[opt_pos + 2]
+        } else if code == 54 && olen == 4 {
+            srv_id = Ipv4Addr.read_from(rx, opt_pos + 2)
+        } else if code == 1 && olen == 4 {
+            mask = Ipv4Addr.read_from(rx, opt_pos + 2)
+        } else if code == 3 && olen >= 4 {
+            gw = Ipv4Addr.read_from(rx, opt_pos + 2)
+        } else if code == 51 && olen == 4 {
+            lease_secs = read_u32_be(rx, opt_pos + 2)
+        }
+        opt_pos += 2 + olen
+    }
+
+    if msg_type == DHCP_MSG_OFFER && cli.state == DHCPC_DISCOVERING && !yiaddr.is_zero() {
+        cli.offered_ip = yiaddr
+        cli.server_ip = srv_id
+        cli.subnet_mask = mask
+        cli.gateway_ip = gw
+        cli.state = DHCPC_REQUESTING
+        cli.next_tx_ms = now_ms + 1500
+        return build_dhcp_client_msg(
+            mut tx,
+            our_mac,
+            ip_id,
+            DHCP_MSG_REQUEST,
+            cli.xid,
+            yiaddr,
+            srv_id,
+        )
+    }
+
+    if msg_type == DHCP_MSG_ACK && !yiaddr.is_zero() {
+        our_ip = yiaddr
+        cli.offered_ip = yiaddr
+        cli.server_ip = srv_id
+        cli.subnet_mask = mask
+        cli.gateway_ip = gw
+        cli.lease_secs = lease_secs
+        cli.state = DHCPC_BOUND
+        cli.bound_ms = now_ms
+        cli.next_tx_ms = now_ms + 1500
+        if !eth.src.is_zero() && !eth.src.is_multicast() && !gw.is_zero() {
+            arp.learn(gw, eth.src, now_ms)
+        }
+        return build_gratuitous_arp(mut tx, our_mac, yiaddr)
+    }
+
+    if msg_type == DHCP_MSG_NAK {
+        our_ip = Ipv4Addr.ZERO
+        cli.state = DHCPC_DISCOVERING
+        cli.next_tx_ms = now_ms
+    }
+
+    0
+}

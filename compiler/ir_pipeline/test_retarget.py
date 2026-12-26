@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the blood-esp RV32IMAC IR retargeting and Hot-IRAM/Cold-Flash optimizer."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -365,6 +366,253 @@ pub fn main() -> u8 {
         subprocess.run([str(rt_bin)], check=True)
 
 
+def test_c_escape_bytes() -> None:
+    assert r.c_escape_bytes("BLOOD-ESP") == "BLOOD-ESP"
+    assert r.c_escape_bytes('a"b\\c') == 'a\\"b\\\\c'
+    assert r.c_escape_bytes("x\ny\r\t\x00z") == "x\\012y\\015\\011\\000z"
+
+    # Non-ASCII UTF-8 followed by hex digits (e.g. `über`, `caféa`, `🔥07`) MUST compile
+    # identically in Clang without `hex escape sequence out of range`!
+    tricky = 'A"B\\C\nüber07caféa🔥'
+    escaped = r.c_escape_bytes(tricky)
+    assert '"' not in escaped.replace('\\"', "")
+    assert all(0x20 <= ord(ch) <= 0x7E for ch in escaped)
+
+    with tempfile.TemporaryDirectory(prefix="blood_esp_cesc_") as tmp:
+        d = Path(tmp)
+        (d / "creds.h").write_text(f'#define FROM_H "{escaped}"\n', encoding="utf-8")
+        (d / "check.c").write_text(
+            """
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    const unsigned char a[] = FROM_D;
+    const unsigned char b[] = FROM_H;
+    if (sizeof(a) != sizeof(b) || memcmp(a, b, sizeof(a)) != 0) return 1;
+    for (size_t i = 0; i + 1 < sizeof(a); ++i) printf("%02x", a[i]);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "clang",
+                "-Wall",
+                "-Werror",
+                f'-DFROM_D="{escaped}"',
+                "-include",
+                str(d / "creds.h"),
+                str(d / "check.c"),
+                "-o",
+                str(d / "check"),
+            ],
+            check=True,
+        )
+        got_hex = subprocess.check_output([str(d / "check")], text=True)
+        assert got_hex == tricky.encode("utf-8").hex()
+
+        # Verify _write_wifi_creds_header creates 0600 header with BLOOD_WIFI_* macros
+        creds_h = r._write_wifi_creds_header(d, 'My"Net', 'p@ss\\word"über')
+        try:
+            mode = os.stat(creds_h).st_mode & 0o777
+            assert mode == 0o600, f"Expected 0600 permissions on wifi_creds.h, got {oct(mode)}"
+            txt = creds_h.read_text(encoding="utf-8")
+            assert "#define BLOOD_WIFI_STA_MODE 1" in txt
+            assert '#define BLOOD_WIFI_STA_SSID "My\\"Net"' in txt
+            assert '#define BLOOD_WIFI_STA_PASS "p@ss\\\\word\\"\\303\\274ber"' in txt
+        finally:
+            creds_h.unlink(missing_ok=True)
+
+        # Reject --sta-pass-file without --sta-ssid
+        try:
+            r.build_blood_esp32c6(
+                pkg_dir=Path("."),
+                entry="x.main",
+                out_dir=d / "out",
+                name="test",
+                wifi=True,
+                sta_pass_file=d / "pass.txt",
+            )
+            raise AssertionError("Expected ValueError for sta_pass_file without sta_ssid")
+        except ValueError as e:
+            assert "sta-ssid" in str(e)
+
+
+def test_resolve_wifi_blobs_dir() -> None:
+    assert len(r.WIFI_ROM_SCRIPTS) == 11
+    assert len(r.WIFI_BLOBS) == 12
+
+    old_env = os.environ.get("BLOOD_ESP_WIFI_BLOBS")
+    try:
+        os.environ.pop("BLOOD_ESP_WIFI_BLOBS", None)
+        with tempfile.TemporaryDirectory(prefix="blood_esp_blobs_") as tmp:
+            root = Path(tmp)
+            # Missing default dir raises helpful FileNotFoundError mentioning fetch_blobs.py
+            try:
+                r.resolve_wifi_blobs_dir(root, None)
+                raise AssertionError("Expected FileNotFoundError for missing blobs dir")
+            except FileNotFoundError as e:
+                assert "python3 compiler/wifi_rt/fetch_blobs.py" in str(e)
+
+            # Partial dir (11 of 12 blobs) names missing blob and instructs fetch_blobs.py
+            partial = root / "partial"
+            partial.mkdir()
+            for blob in r.WIFI_BLOBS[:-1]:
+                (partial / blob).write_bytes(b"!<arch>\n")
+            try:
+                r.resolve_wifi_blobs_dir(root, partial)
+                raise AssertionError("Expected FileNotFoundError for partial blobs dir")
+            except FileNotFoundError as e:
+                msg = str(e)
+                assert r.WIFI_BLOBS[-1] in msg
+                assert "python3 compiler/wifi_rt/fetch_blobs.py" in msg
+
+            # Complete explicit dir succeeds
+            (partial / r.WIFI_BLOBS[-1]).write_bytes(b"!<arch>\n")
+            assert r.resolve_wifi_blobs_dir(root, partial) == partial.resolve()
+
+            # Complete BLOOD_ESP_WIFI_BLOBS env var succeeds
+            os.environ["BLOOD_ESP_WIFI_BLOBS"] = str(partial)
+            assert r.resolve_wifi_blobs_dir(root, None) == partial.resolve()
+
+            # Default repo_root / compiler / wifi_rt / blobs succeeds when env var unset
+            os.environ.pop("BLOOD_ESP_WIFI_BLOBS", None)
+            default_dir = root / "compiler" / "wifi_rt" / "blobs"
+            default_dir.mkdir(parents=True)
+            for blob in r.WIFI_BLOBS:
+                (default_dir / blob).write_bytes(b"!<arch>\n")
+            assert r.resolve_wifi_blobs_dir(root, None) == default_dir.resolve()
+    finally:
+        if old_env is None:
+            os.environ.pop("BLOOD_ESP_WIFI_BLOBS", None)
+        else:
+            os.environ["BLOOD_ESP_WIFI_BLOBS"] = old_env
+
+
+def test_wifi_stack_kb_validation_and_lld_cmd() -> None:
+    assert r.validate_wifi_stack_kb(16) == 16
+    assert r.validate_wifi_stack_kb(64) == 64
+    assert r.validate_wifi_stack_kb(256) == 256
+
+    for bad in (-1, 0, 8, 15, 257, 512, True, False):
+        try:
+            r.validate_wifi_stack_kb(bad)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected ValueError for wifi_stack_kb={bad!r}")
+        except ValueError:
+            pass
+
+    # build_blood_esp32c6 must reject out-of-range wifi_stack_kb immediately
+    for bad in (15, 257):
+        try:
+            r.build_blood_esp32c6(
+                pkg_dir=Path("."),
+                entry="x.main",
+                out_dir=Path("/tmp/unused"),
+                name="test",
+                wifi=True,
+                wifi_stack_kb=bad,
+            )
+            raise AssertionError(f"Expected ValueError from build_blood_esp32c6 for wifi_stack_kb={bad}")
+        except ValueError:
+            pass
+
+    rom_paths = [Path("rom") / s for s in r.WIFI_ROM_SCRIPTS]
+    group = [Path("app.o"), Path("wifi_osi.o"), Path("wifi_phy_c6.o"), Path("flash_store.o")] + [
+        Path("blobs") / b for b in r.WIFI_BLOBS
+    ]
+    cmd_ld = r.build_wifi_lld_cmd(
+        "/usr/bin/ld.lld",
+        Path("esp32c6_wifi.ld"),
+        rom_paths,
+        Path("start_wifi.o"),
+        group,
+        Path("out.elf"),
+        wifi_stack_kb=148,
+    )
+    assert "-flavor" not in cmd_ld
+    assert "--defsym=_wifi_main_stack_size=151552" in cmd_ld
+    assert "--start-group" in cmd_ld and "--end-group" in cmd_ld
+    for rom_s in r.WIFI_ROM_SCRIPTS:
+        assert f"rom/{rom_s}" in cmd_ld
+
+    cmd_rust = r.build_wifi_lld_cmd(
+        "/opt/rust/bin/rust-lld",
+        Path("esp32c6_wifi.ld"),
+        rom_paths,
+        Path("start_wifi.o"),
+        group,
+        Path("out.elf"),
+        wifi_stack_kb=64,
+    )
+    assert cmd_rust[:4] == ["/opt/rust/bin/rust-lld", "-flavor", "gnu", "--gc-sections"]
+    assert "--defsym=_wifi_main_stack_size=65536" in cmd_rust
+
+
+def test_alwaysinline_promotion_regex_safety() -> None:
+    sample_ir = '''target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
+target triple = "riscv32-unknown-none-elf"
+
+define internal fastcc i32 @blood$pkg_pkg.hot_hash2d$aaa(i32 %x) noinline #0 section ".iram1.text" align 4 {
+entry:
+  ret i32 %x
+}
+
+define internal fastcc i32 @blood$pkg_pkg.foo.bar$bbb(i32 %x) optsize minsize noinline #0 section ".flash.text" align 2 {
+entry:
+  ret i32 %x
+}
+
+define internal fastcc i32 @blood$pkg_pkg.fooXbar$ccc(i32 %x) noinline #0 section ".iram1.text" align 4 {
+entry:
+  ret i32 %x
+}
+
+define internal fastcc i32 @blood$pkg_pkg.unrelated$ddd(ptr %hot_hash2d) noinline #0 section ".iram1.text" align 4 {
+entry:
+  ret i32 0
+}
+
+define dso_local i32 @c_hot_hash2d(i32 %x) noinline #0 section ".iram1.text" align 4 {
+entry:
+  ret i32 %x
+}
+
+define internal fastcc i32 @blood$pkg_pkg.optnone_hot_hash2d$eee(i32 %x) optnone noinline #0 section ".flash.text" {
+entry:
+  ret i32 %x
+}
+
+attributes #0 = { nounwind }
+'''
+    # Includes regex metacharacters (`.`, `[`, `.*`, `+`, `$`) and an empty string!
+    promoted = r.promote_alwaysinline_functions(
+        sample_ir,
+        ["hot_hash2d", "foo.bar", "[unclosed", ".*", "", "x+y$"],
+    )
+    # Exact @blood$ matches promoted from noinline -> alwaysinline
+    assert 'define internal fastcc i32 @blood$pkg_pkg.hot_hash2d$aaa(i32 %x) alwaysinline #0 section ".iram1.text" align 4 {' in promoted
+    assert 'define internal fastcc i32 @blood$pkg_pkg.foo.bar$bbb(i32 %x) optsize minsize alwaysinline #0 section ".flash.text" align 2 {' in promoted
+    # Regex `.` in `foo.bar` and `.*` MUST NOT act as regex wildcards!
+    assert 'define internal fastcc i32 @blood$pkg_pkg.fooXbar$ccc(i32 %x) noinline #0 section ".iram1.text" align 4 {' in promoted
+    # Parameter name `%hot_hash2d` MUST NOT trigger promotion on `@blood$pkg_pkg.unrelated$ddd`!
+    assert 'define internal fastcc i32 @blood$pkg_pkg.unrelated$ddd(ptr %hot_hash2d) noinline #0 section ".iram1.text" align 4 {' in promoted
+    # Non-@blood$ symbol MUST NOT be promoted!
+    assert 'define dso_local i32 @c_hot_hash2d(i32 %x) noinline #0 section ".iram1.text" align 4 {' in promoted
+    # `optnone noinline` MUST stay untouched for LLVM verifier soundness!
+    assert 'define internal fastcc i32 @blood$pkg_pkg.optnone_hot_hash2d$eee(i32 %x) optnone noinline #0 section ".flash.text" {' in promoted
+
+    # Promoted IR must pass LLVM's verifier cleanly
+    with tempfile.NamedTemporaryFile("w", suffix=".ll", delete=False) as tf:
+        tf.write(promoted)
+        p = Path(tf.name)
+    try:
+        res = subprocess.run(["opt", "-passes=verify", "-disable-output", str(p)], capture_output=True, text=True)
+        assert res.returncode == 0, f"LLVM verify failed on promoted IR:\n{res.stderr}\nIR:\n{promoted}"
+    finally:
+        p.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     test_retarget_hot_cold_and_grammar()
     test_retarget_rejects_incompatible_c_abi_and_live_wasm()
@@ -373,5 +621,9 @@ if __name__ == "__main__":
     test_flash_only_tiering()
     test_lld_command_flavor_handling()
     test_retargeted_ir_passes_llvm_verify()
+    test_c_escape_bytes()
+    test_resolve_wifi_blobs_dir()
+    test_wifi_stack_kb_validation_and_lld_cmd()
+    test_alwaysinline_promotion_regex_safety()
     test_nested_scoped_arena_and_wasm_string_end_to_end()
     print("OK: all retarget_rv32 + runtime integration tests passed")

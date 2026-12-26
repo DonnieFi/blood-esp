@@ -1,0 +1,283 @@
+namespace blood_net
+
+// Ethernet II, IPv4 framing helpers, and RFC 826 ARP Responder + 16-entry LRU ARP Table.
+
+pub const ARP_TABLE_CAP: u64 = 16
+pub const ARP_FRAME_LEN: u32 = 42
+
+pub const ARP_OP_REQUEST: u16 = 1
+pub const ARP_OP_REPLY: u16 = 2
+
+/// Parsed Ethernet II header (14 bytes).
+@derive(Copy, Eq)
+pub struct EthHeader {
+    pub dst: MacAddr
+    pub src: MacAddr
+    pub ethertype: u16
+}
+
+/// Parsed IPv4 header (20..60 bytes).
+@derive(Copy, Eq)
+pub struct Ipv4Header {
+    pub ihl_bytes: u64
+    pub total_len: u64
+    pub id: u16
+    pub flags_frag: u16
+    pub ttl: u8
+    pub proto: u8
+    pub src: Ipv4Addr
+    pub dst: Ipv4Addr
+}
+
+/// Parse an Ethernet II header from `frame[0..len]`.
+pub fn parse_eth(frame: [u8], len: u64) -> Option<EthHeader> {
+    if len < ETH_HDR_LEN || len > frame.len() {
+        return .None
+    }
+    let dst = MacAddr.read_from(frame, 0)
+    let src = MacAddr.read_from(frame, 6)
+    let ethertype = read_u16_be(frame, 12)
+    .Some(EthHeader { dst, src, ethertype })
+}
+
+/// Write a 14-byte Ethernet II header into `frame[0..14]`.
+@inline
+pub fn write_eth(mut frame: [u8], dst: MacAddr, src: MacAddr, ethertype: u16) -> ()
+    requires frame.len() >= ETH_HDR_LEN
+{
+    dst.write_to(mut frame, 0)
+    src.write_to(mut frame, 6)
+    write_u16_be(mut frame, 12, ethertype)
+}
+
+/// Parse & validate an IPv4 header at `frame[14..frame_len]`.
+/// Rejects invalid version, IHL < 5, truncated length, fragmented packets, and bad checksums.
+pub fn parse_ipv4(frame: [u8], frame_len: u64) -> Option<Ipv4Header> {
+    if frame_len < ETH_HDR_LEN + IPV4_MIN_HDR_LEN || frame_len > frame.len() {
+        return .None
+    }
+    let ver_ihl = frame[14]
+    if (ver_ihl >> 4) != 4 {
+        return .None
+    }
+    let ihl = (ver_ihl & 0x0F).to_u64()
+    if ihl < 5 {
+        return .None
+    }
+    let ihl_bytes = ihl << 2
+    let total_len = read_u16_be(frame, 16).to_u64()
+    if total_len < ihl_bytes {
+        return .None
+    }
+    if ETH_HDR_LEN + total_len > frame_len {
+        return .None
+    }
+    let flags_frag = read_u16_be(frame, 20)
+    // Reject fragmented packets (MF=0x2000 or fragment offset != 0).
+    if (flags_frag & 0x3FFF) != 0 {
+        return .None
+    }
+    if ipv4_checksum(frame, ETH_HDR_LEN, ihl_bytes) != 0 {
+        return .None
+    }
+    let id = read_u16_be(frame, 18)
+    let ttl = frame[22]
+    let proto = frame[23]
+    let src = Ipv4Addr.read_from(frame, 26)
+    let dst = Ipv4Addr.read_from(frame, 30)
+    .Some(Ipv4Header { ihl_bytes, total_len, id, flags_frag, ttl, proto, src, dst })
+}
+
+/// Write a standard 20-byte IPv4 header (DF=1, TTL=64) at `frame[14..34]` with computed checksum.
+@overflow(wrap)
+pub fn write_ipv4(
+    mut frame: [u8],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: u8,
+    id: u16,
+    payload_len: u16,
+) -> ()
+    requires frame.len() >= 34
+{
+    let total_len: u16 = 20u16 + payload_len
+    frame[14] = 0x45
+    frame[15] = 0x00
+    write_u16_be(mut frame, 16, total_len)
+    write_u16_be(mut frame, 18, id)
+    write_u16_be(mut frame, 20, 0x4000) // Don't Fragment
+    frame[22] = 64
+    frame[23] = proto
+    frame[24] = 0
+    frame[25] = 0
+    src.write_to(mut frame, 26)
+    dst.write_to(mut frame, 30)
+    let csum = ipv4_checksum(frame, 14, 20)
+    write_u16_be(mut frame, 24, csum)
+}
+
+/// Single ARP cache entry.
+@derive(Copy, Eq)
+pub struct ArpEntry {
+    pub ip: Ipv4Addr
+    pub mac: MacAddr
+    pub last_seen_ms: u64
+    pub valid: bool
+}
+
+@inline
+pub fn ArpEntry.empty() -> ArpEntry {
+    ArpEntry {
+        ip: Ipv4Addr.ZERO,
+        mac: MacAddr.ZERO,
+        last_seen_ms: 0,
+        valid: false,
+    }
+}
+
+/// Fixed 16-entry LRU ARP table (384 bytes, zero heap).
+pub struct ArpTable {
+    pub entries: [ArpEntry; 16]
+}
+
+pub fn ArpTable.new() -> ArpTable {
+    ArpTable { entries: [ArpEntry.empty(); 16] }
+}
+
+/// Record or refresh an IPv4 -> MAC mapping, evicting the oldest entry if full.
+pub fn ArpTable.learn(mut t: ArpTable, ip: Ipv4Addr, mac: MacAddr, now_ms: u64) -> () {
+    if ip.is_zero() || ip.is_broadcast() || mac.is_zero() || mac.is_multicast() {
+        return
+    }
+    let free_idx: u64 = ARP_TABLE_CAP
+    let oldest_idx: u64 = 0
+    let oldest_ms: u64 = std.u64.MAX
+
+    for i in 0..ARP_TABLE_CAP {
+        if t.entries[i].valid {
+            if t.entries[i].ip == ip {
+                t.entries[i].mac = mac
+                t.entries[i].last_seen_ms = now_ms
+                return
+            }
+            if t.entries[i].last_seen_ms < oldest_ms {
+                oldest_ms = t.entries[i].last_seen_ms
+                oldest_idx = i
+            }
+        } else if free_idx == ARP_TABLE_CAP {
+            free_idx = i
+        }
+    }
+
+    let slot = if free_idx < ARP_TABLE_CAP { free_idx } else { oldest_idx }
+    t.entries[slot] = ArpEntry { ip, mac, last_seen_ms: now_ms, valid: true }
+}
+
+/// Look up a cached MAC address for `ip`.
+pub fn ArpTable.lookup(t: ArpTable, ip: Ipv4Addr) -> Option<MacAddr> {
+    for i in 0..ARP_TABLE_CAP {
+        if t.entries[i].valid && t.entries[i].ip == ip {
+            return .Some(t.entries[i].mac)
+        }
+    }
+    .None
+}
+
+/// Build a 42-byte Ethernet + ARP Reply frame into `out`.
+pub fn build_arp_reply(
+    mut out: [u8],
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    target_mac: MacAddr,
+    target_ip: Ipv4Addr,
+) -> u32
+    requires out.len() >= 42
+{
+    write_eth(mut out, target_mac, our_mac, ETHERTYPE_ARP)
+    write_u16_be(mut out, 14, 1)              // HTYPE = Ethernet
+    write_u16_be(mut out, 16, ETHERTYPE_IPV4) // PTYPE = IPv4
+    out[18] = 6                               // HLEN = 6
+    out[19] = 4                               // PLEN = 4
+    write_u16_be(mut out, 20, ARP_OP_REPLY)
+    our_mac.write_to(mut out, 22)
+    our_ip.write_to(mut out, 28)
+    target_mac.write_to(mut out, 32)
+    target_ip.write_to(mut out, 38)
+    ARP_FRAME_LEN
+}
+
+/// Build a 42-byte broadcast ARP Request frame asking who-has `target_ip`.
+pub fn build_arp_request(
+    mut out: [u8],
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    target_ip: Ipv4Addr,
+) -> u32
+    requires out.len() >= 42
+{
+    write_eth(mut out, MacAddr.BROADCAST, our_mac, ETHERTYPE_ARP)
+    write_u16_be(mut out, 14, 1)
+    write_u16_be(mut out, 16, ETHERTYPE_IPV4)
+    out[18] = 6
+    out[19] = 4
+    write_u16_be(mut out, 20, ARP_OP_REQUEST)
+    our_mac.write_to(mut out, 22)
+    our_ip.write_to(mut out, 28)
+    MacAddr.ZERO.write_to(mut out, 32)
+    target_ip.write_to(mut out, 38)
+    ARP_FRAME_LEN
+}
+
+/// Build a 42-byte broadcast Gratuitous ARP announcement for `(our_mac, our_ip)`.
+pub fn build_gratuitous_arp(mut out: [u8], our_mac: MacAddr, our_ip: Ipv4Addr) -> u32
+    requires out.len() >= 42
+{
+    write_eth(mut out, MacAddr.BROADCAST, our_mac, ETHERTYPE_ARP)
+    write_u16_be(mut out, 14, 1)
+    write_u16_be(mut out, 16, ETHERTYPE_IPV4)
+    out[18] = 6
+    out[19] = 4
+    write_u16_be(mut out, 20, ARP_OP_REPLY)
+    our_mac.write_to(mut out, 22)
+    our_ip.write_to(mut out, 28)
+    MacAddr.BROADCAST.write_to(mut out, 32)
+    our_ip.write_to(mut out, 38)
+    ARP_FRAME_LEN
+}
+
+/// Process an incoming ARP frame: updates `table` and builds an ARP Reply in `tx` if requested.
+/// Returns the reply frame length (`42`) or `0` if no reply should be sent.
+pub fn handle_arp(
+    mut table: ArpTable,
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    rx: [u8],
+    rx_len: u64,
+    mut tx: [u8],
+    now_ms: u64,
+) -> u32 {
+    if rx_len < 42 || rx_len > rx.len() || tx.len() < 42 {
+        return 0
+    }
+    let htype = read_u16_be(rx, 14)
+    let ptype = read_u16_be(rx, 16)
+    let hlen = rx[18]
+    let plen = rx[19]
+    if htype != 1 || ptype != ETHERTYPE_IPV4 || hlen != 6 || plen != 4 {
+        return 0
+    }
+    let oper = read_u16_be(rx, 20)
+    if oper != ARP_OP_REQUEST && oper != ARP_OP_REPLY {
+        return 0
+    }
+    let sha = MacAddr.read_from(rx, 22)
+    let spa = Ipv4Addr.read_from(rx, 28)
+    let tpa = Ipv4Addr.read_from(rx, 38)
+
+    table.learn(spa, sha, now_ms)
+
+    if oper == ARP_OP_REQUEST && tpa == our_ip && !sha.is_zero() && !sha.is_multicast() {
+        return build_arp_reply(mut tx, our_mac, our_ip, sha, spa)
+    }
+    0
+}

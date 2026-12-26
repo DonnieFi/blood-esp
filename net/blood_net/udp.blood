@@ -1,0 +1,517 @@
+namespace blood_net
+
+// Pure-Blood, zero-`unsafe`, zero-heap UDP datagram ring transport for `NetStack`.
+//
+// Designed for Simple Voice Chat on UDP port 24454 (~3.1 KB static SRAM: 2 RX × 512 B + 4 TX × 512 B).
+// Reuses `parse_udp` / `write_udp_packet` (RFC 768 checksum verification & generation) and `ArpTable`.
+
+/// Metadata returned by `NetStack.udp_recv`.
+@derive(Copy, Eq)
+pub struct UdpDatagram {
+    pub ok: bool
+    pub src_ip: Ipv4Addr
+    pub src_port: u16
+    pub dst_port: u16
+    pub len: u32
+}
+
+@inline
+pub fn UdpDatagram.empty() -> UdpDatagram {
+    UdpDatagram {
+        ok: false,
+        src_ip: Ipv4Addr.ZERO,
+        src_port: 0,
+        dst_port: 0,
+        len: 0,
+    }
+}
+
+/// Fixed 512-byte UDP datagram queue entry.
+pub struct UdpSlot {
+    pub valid: bool
+    pub ip: Ipv4Addr
+    pub src_port: u16
+    pub dst_port: u16
+    pub len: u16
+    pub data: [u8; 512]
+}
+
+@inline(never)
+pub fn UdpSlot.empty() -> UdpSlot {
+    UdpSlot {
+        valid: false,
+        ip: Ipv4Addr.ZERO,
+        src_port: 0,
+        dst_port: 0,
+        len: 0,
+        data: [0u8; 512],
+    }
+}
+
+/// Fixed-size zero-heap UDP RX (2 slots) + TX (4 slots) queue (~3.17 KB SRAM).
+pub struct UdpQueue {
+    pub rx: [UdpSlot; 2]
+    pub rx_head: u8
+    pub rx_count: u8
+    pub tx: [UdpSlot; 4]
+    pub tx_head: u8
+    pub tx_count: u8
+}
+
+@inline(never)
+pub fn UdpQueue.new() -> UdpQueue {
+    UdpQueue {
+        rx: [UdpSlot.empty(), UdpSlot.empty()],
+        rx_head: 0,
+        rx_count: 0,
+        tx: [UdpSlot.empty(), UdpSlot.empty(), UdpSlot.empty(), UdpSlot.empty()],
+        tx_head: 0,
+        tx_count: 0,
+    }
+}
+
+/// Push a validated incoming UDP datagram from `frame` into `q.rx`.
+/// Returns `true` if queued, or `false` if truncated, oversize (>512 B), or queue full.
+@overflow(wrap)
+pub fn udp_handle_rx(
+    mut q: UdpQueue,
+    ip: Ipv4Header,
+    udp: UdpHeader,
+    frame: [u8],
+) -> bool {
+    if q.rx_count.to_u64() >= UDP_RX_SLOTS {
+        return false
+    }
+    let payload_off: u64 = ETH_HDR_LEN + ip.ihl_bytes + UDP_HDR_LEN
+    let udp_len: u64 = udp.length.to_u64()
+    if udp_len < UDP_HDR_LEN {
+        return false
+    }
+    let payload_len: u64 = udp_len - UDP_HDR_LEN
+    if payload_len > UDP_MAX_PAYLOAD {
+        return false
+    }
+    if payload_off > frame.len() || payload_len > frame.len() - payload_off {
+        return false
+    }
+    let tail: u64 = (q.rx_head.to_u64() + q.rx_count.to_u64()) % UDP_RX_SLOTS
+    q.rx[tail].valid = true
+    q.rx[tail].ip = ip.src
+    q.rx[tail].src_port = udp.src_port
+    q.rx[tail].dst_port = udp.dst_port
+    q.rx[tail].len = payload_len.to_u16()
+    for i in 0..payload_len {
+        q.rx[tail].data[i] = frame[payload_off + i]
+    }
+    q.rx_count += 1
+    true
+}
+
+/// Pop the oldest incoming UDP datagram into `dst[0..min(max_len, dst.len(), len)]`.
+@overflow(wrap)
+pub fn udp_queue_recv(mut q: UdpQueue, mut dst: [u8], max_len: u32) -> UdpDatagram {
+    if q.rx_count == 0 {
+        return UdpDatagram.empty()
+    }
+    let idx: u64 = q.rx_head.to_u64() % UDP_RX_SLOTS
+    let pkt_len: u32 = q.rx[idx].len.to_u32()
+    let dst_cap: u32 = if dst.len() > UDP_MAX_PAYLOAD {
+        UDP_MAX_PAYLOAD.to_u32()
+    } else {
+        dst.len().to_u32()
+    }
+    let copy_len: u32 = min_u32(min_u32(pkt_len, max_len), dst_cap)
+    let copy_u64: u64 = copy_len.to_u64()
+    for i in 0..copy_u64 {
+        dst[i] = q.rx[idx].data[i]
+    }
+    let res = UdpDatagram {
+        ok: true,
+        src_ip: q.rx[idx].ip,
+        src_port: q.rx[idx].src_port,
+        dst_port: q.rx[idx].dst_port,
+        len: copy_len,
+    }
+    q.rx[idx].valid = false
+    q.rx_head = ((idx + 1) % UDP_RX_SLOTS).to_u8()
+    q.rx_count -= 1
+    res
+}
+
+/// Enqueue an outgoing UDP datagram into `q.tx` for transmission on the next `NetStack.poll()`.
+@overflow(wrap)
+pub fn udp_queue_send(
+    mut q: UdpQueue,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    src_port: u16,
+    payload: [u8],
+    len: u32,
+) -> bool {
+    if q.tx_count.to_u64() >= UDP_TX_SLOTS {
+        return false
+    }
+    if dst_ip.is_zero() || dst_port == 0 || src_port == 0 {
+        return false
+    }
+    let n: u64 = len.to_u64()
+    if n > UDP_MAX_PAYLOAD || n > payload.len() {
+        return false
+    }
+    let tail: u64 = (q.tx_head.to_u64() + q.tx_count.to_u64()) % UDP_TX_SLOTS
+    q.tx[tail].valid = true
+    q.tx[tail].ip = dst_ip
+    q.tx[tail].src_port = src_port
+    q.tx[tail].dst_port = dst_port
+    q.tx[tail].len = n.to_u16()
+    for i in 0..n {
+        q.tx[tail].data[i] = payload[i]
+    }
+    q.tx_count += 1
+    true
+}
+
+/// Resolve destination MAC from the ARP table (falling back to broadcast or STA default gateway).
+priv fn resolve_udp_dst_mac(
+    arp: ArpTable,
+    dhcp_client: DhcpClient,
+    dst_ip: Ipv4Addr,
+) -> Option<MacAddr> {
+    if dst_ip.is_broadcast() {
+        return .Some(MacAddr.BROADCAST)
+    }
+    if arp.lookup(dst_ip) is .Some(m) {
+        return .Some(m)
+    }
+    if dhcp_client.enabled && !dhcp_client.gateway_ip.is_zero() {
+        if arp.lookup(dhcp_client.gateway_ip) is .Some(gw_mac) {
+            return .Some(gw_mac)
+        }
+    }
+    .None
+}
+
+/// Build an Ethernet + IPv4 + UDP frame in `tx_scratch` and transmit via `FrameDev`.
+/// If the peer MAC is not yet cached in ARP, emits a broadcast ARP Request and returns `false`.
+@overflow(wrap)
+pub fn udp_send_frame(
+    arp: ArpTable,
+    dhcp_client: DhcpClient,
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    mut tx_scratch: [u8],
+    mut stats: NetStats,
+    mut ip_id: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    src_port: u16,
+    payload: [u8],
+    len: u32,
+) -> bool needs { FrameDev } {
+    if our_ip.is_zero() || dst_ip.is_zero() || dst_port == 0 || src_port == 0 {
+        return false
+    }
+    let n: u64 = len.to_u64()
+    if n > UDP_MAX_PAYLOAD || n > payload.len() {
+        return false
+    }
+    if tx_scratch.len() < 42 + n {
+        return false
+    }
+    let .Some(dst_mac) = resolve_udp_dst_mac(arp, dhcp_client, dst_ip) else {
+        // Trigger ARP resolution so subsequent datagrams succeed immediately.
+        if tx_scratch.len() >= 42 {
+            let arp_len = build_arp_request(mut tx_scratch, our_mac, our_ip, dst_ip)
+            if FrameDev.send_tx(tx_scratch, arp_len) {
+                stats.tx_frames += 1
+            }
+        }
+        return false
+    }
+    for i in 0..n {
+        tx_scratch[42 + i] = payload[i]
+    }
+    ip_id += 1
+    let frame_len = write_udp_packet(
+        mut tx_scratch,
+        dst_mac,
+        our_mac,
+        our_ip,
+        dst_ip,
+        ip_id,
+        src_port,
+        dst_port,
+        n.to_u16(),
+    )
+    let ok = FrameDev.send_tx(tx_scratch, frame_len)
+    if ok {
+        stats.tx_frames += 1
+        stats.tx_bytes += n
+    }
+    ok
+}
+
+/// Drain all queued outgoing UDP datagrams in `q.tx` via `FrameDev`.
+@overflow(wrap)
+pub fn udp_flush_tx(
+    mut q: UdpQueue,
+    arp: ArpTable,
+    dhcp_client: DhcpClient,
+    our_mac: MacAddr,
+    our_ip: Ipv4Addr,
+    mut tx_scratch: [u8],
+    mut stats: NetStats,
+    mut ip_id: u16,
+) -> u32 needs { FrameDev } {
+    let sent: u32 = 0
+    while q.tx_count > 0 {
+        let idx: u64 = q.tx_head.to_u64() % UDP_TX_SLOTS
+        let dst_ip = q.tx[idx].ip
+        let dst_port = q.tx[idx].dst_port
+        let src_port = q.tx[idx].src_port
+        let plen: u32 = q.tx[idx].len.to_u32()
+        let ok = udp_send_frame(
+            arp,
+            dhcp_client,
+            our_mac,
+            our_ip,
+            mut tx_scratch,
+            mut stats,
+            mut ip_id,
+            dst_ip,
+            dst_port,
+            src_port,
+            q.tx[idx].data,
+            plen,
+        )
+        q.tx[idx].valid = false
+        q.tx_head = ((idx + 1) % UDP_TX_SLOTS).to_u8()
+        q.tx_count -= 1
+        if ok {
+            sent += 1
+        }
+    }
+    sent
+}
+
+// ============================================================================
+// Pure-Blood UDP Transport Unit & Zero-Heap Budget Tests
+// ============================================================================
+
+priv struct UdpTestWire {
+    rx_valid: bool
+    rx_len: u32
+    rx_frame: [u8; 600]
+    tx_count: u32
+    tx_len: u32
+    tx_frame: [u8; 600]
+    now_ms: u64
+}
+
+priv fn UdpTestWire.new() -> UdpTestWire {
+    UdpTestWire {
+        rx_valid: false,
+        rx_len: 0,
+        rx_frame: [0u8; 600],
+        tx_count: 0,
+        tx_len: 0,
+        tx_frame: [0u8; 600],
+        now_ms: 1000,
+    }
+}
+
+priv shareable service UdpWireCtrl {
+    fn inject_rx(frame: [u8], len: u32) -> ()
+    fn take_tx(mut dst: [u8]) -> u32
+    fn get_tx_count() -> u32
+}
+
+priv layer UdpMockFrameDev: FrameDev, UdpWireCtrl {
+    let w: Shared<Mutex<UdpTestWire>> = Shared.new_mutex(UdpTestWire.new())
+
+    fn poll_rx(mut dst: [u8]) -> u32 {
+        w.with_mutex { mut s =>
+            if !s.rx_valid {
+                return 0
+            }
+            let n = if s.rx_len.to_u64() > dst.len() { dst.len().to_u32() } else { s.rx_len }
+            for i in 0..n.to_u64() {
+                dst[i] = s.rx_frame[i]
+            }
+            s.rx_valid = false
+            n
+        }
+    }
+
+    fn send_tx(frame: [u8], len: u32) -> bool {
+        w.with_mutex { mut s =>
+            let n = if len.to_u64() > 600u64 { 600u32 } else { len }
+            for i in 0..n.to_u64() {
+                s.tx_frame[i] = frame[i]
+            }
+            s.tx_len = n
+            s.tx_count += 1
+            true
+        }
+    }
+
+    fn now_ms() -> u64 {
+        w.with_mutex { s => s.now_ms }
+    }
+
+    fn inject_rx(frame: [u8], len: u32) -> () {
+        w.with_mutex { mut s =>
+            let n = if len.to_u64() > 600u64 { 600u32 } else { len }
+            for i in 0..n.to_u64() {
+                s.rx_frame[i] = frame[i]
+            }
+            s.rx_len = n
+            s.rx_valid = true
+        }
+    }
+
+    fn take_tx(mut dst: [u8]) -> u32 {
+        w.with_mutex { mut s =>
+            let n = if s.tx_len.to_u64() > dst.len() { dst.len().to_u32() } else { s.tx_len }
+            for i in 0..n.to_u64() {
+                dst[i] = s.tx_frame[i]
+            }
+            let out = n
+            s.tx_len = 0
+            out
+        }
+    }
+
+    fn get_tx_count() -> u32 {
+        w.with_mutex { s => s.tx_count }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn udp_zero_alloc_roundtrip() -> bool {
+    let q = UdpQueue.new()
+    let ip_hdr = Ipv4Header {
+        ihl_bytes: 20,
+        total_len: 32,
+        id: 1,
+        flags_frag: 0x4000,
+        ttl: 64,
+        proto: IP_PROTO_UDP,
+        src: Ipv4Addr.new(192, 168, 4, 2),
+        dst: Ipv4Addr.new(192, 168, 4, 1),
+    }
+    let frame: [u8; 64] = [0u8; 64]
+    frame[42] = 0xFF
+    frame[43] = 0xAA
+    frame[44] = 0xBB
+    frame[45] = 0xCC
+    let udp_hdr = UdpHeader {
+        src_port: 51234,
+        dst_port: UDP_PORT_VOICE,
+        length: 12,
+        checksum: 0,
+    }
+    if !udp_handle_rx(mut q, ip_hdr, udp_hdr, frame) {
+        return false
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let dg = udp_queue_recv(mut q, mut out, 32)
+    if !dg.ok || dg.len != 4 || dg.src_port != 51234 || dg.dst_port != UDP_PORT_VOICE {
+        return false
+    }
+    if out[0] != 0xFF || out[1] != 0xAA || out[2] != 0xBB || out[3] != 0xCC {
+        return false
+    }
+    // Verify 4 TX slots enqueue cleanly (3-listener voice fan-out + 1 spare)
+    for k in 0..4u32 {
+        if !udp_queue_send(mut q, Ipv4Addr.new(192, 168, 4, (2 + k).to_u8()), 50000u16 + k.to_u16(), UDP_PORT_VOICE, out, 4) {
+            return false
+        }
+    }
+    // 5th slot rejected cleanly without panic
+    if udp_queue_send(mut q, Ipv4Addr.new(192, 168, 4, 9), 50009, UDP_PORT_VOICE, out, 4) {
+        return false
+    }
+    true
+}
+
+test "UDP port 24454 RX/TX ring roundtrip, ARP learning, checksum validation & bad-port drop" {
+    let srv_mac = MacAddr.new(0x02, 0xB1, 0x00, 0xD0, 0x00, 0x01)
+    let srv_ip = Ipv4Addr.new(192, 168, 4, 1)
+    let cli_mac = MacAddr.new(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02)
+    let cli_ip = Ipv4Addr.new(192, 168, 4, 2)
+
+    provide { UdpMockFrameDev } {
+        let st = NetStack.new(srv_mac, srv_ip, 25565)
+        st.set_udp_port(UDP_PORT_VOICE)
+
+        // 1. Build a valid client UDP frame addressed to port 24454
+        let raw_in: [u8; 128] = [0u8; 128]
+        raw_in[42] = 0xFF
+        raw_in[43] = 0x11
+        raw_in[44] = 0x22
+        raw_in[45] = 0x33
+        raw_in[46] = 0x44
+        let flen = write_udp_packet(
+            mut raw_in, srv_mac, cli_mac, cli_ip, srv_ip, 7, 54321, UDP_PORT_VOICE, 5,
+        )
+        UdpWireCtrl.inject_rx(raw_in, flen)
+        let processed = st.poll()
+        assert processed == 1
+        assert st.udp_rx_available() == 1
+
+        // 2. Pop datagram and verify sender metadata & payload
+        let rx_buf: [u8; 64] = [0u8; 64]
+        let dg = st.udp_recv(mut rx_buf, 64)
+        assert dg.ok
+        assert dg.src_ip == cli_ip
+        assert dg.src_port == 54321
+        assert dg.dst_port == UDP_PORT_VOICE
+        assert dg.len == 5
+        assert rx_buf[0] == 0xFF && rx_buf[1] == 0x11 && rx_buf[4] == 0x44
+        assert st.udp_rx_available() == 0
+
+        // 3. Verify ARP learned cli_ip -> cli_mac, and udp_send transmits valid IPv4/UDP reply on poll()
+        let reply_data: [u8; 4] = [0xFF, 0x01, 0x06, 0x99]
+        assert st.udp_send(cli_ip, 54321, UDP_PORT_VOICE, reply_data, 4)
+        assert st.has_pending_tx()
+        let _ = st.poll()
+        assert !st.has_pending_tx()
+        assert UdpWireCtrl.get_tx_count() == 1
+
+        let tx_out: [u8; 128] = [0u8; 128]
+        let tlen = UdpWireCtrl.take_tx(mut tx_out)
+        assert tlen == 46
+        let .Some(eth) = parse_eth(tx_out, tlen.to_u64()) else { assert false; return }
+        assert eth.dst == cli_mac && eth.src == srv_mac
+        let .Some(ip) = parse_ipv4(tx_out, tlen.to_u64()) else { assert false; return }
+        assert ip.src == srv_ip && ip.dst == cli_ip && ip.proto == IP_PROTO_UDP
+        let .Some(udp) = parse_udp(tx_out, ip) else { assert false; return }
+        assert udp.src_port == UDP_PORT_VOICE && udp.dst_port == 54321 && udp.length == 12
+        assert tx_out[42] == 0xFF && tx_out[43] == 0x01 && tx_out[44] == 0x06 && tx_out[45] == 0x99
+
+        // 4. Corrupted UDP checksum must be dropped silently
+        raw_in[42] = 0xFE // corrupts payload without updating checksum
+        UdpWireCtrl.inject_rx(raw_in, flen)
+        let _ = st.poll()
+        assert st.udp_rx_available() == 0
+
+        // 5. Unmatched UDP port must be ignored
+        let wrong_port: [u8; 128] = [0u8; 128]
+        wrong_port[42] = 0xAA
+        let wlen = write_udp_packet(
+            mut wrong_port, srv_mac, cli_mac, cli_ip, srv_ip, 8, 54321, 19132, 1,
+        )
+        UdpWireCtrl.inject_rx(wrong_port, wlen)
+        let _ = st.poll()
+        assert st.udp_rx_available() == 0
+
+        // 6. Direct immediate TX via udp_send_now works cleanly
+        assert st.udp_send_now(cli_ip, 54321, UDP_PORT_VOICE, reply_data, 4)
+        assert UdpWireCtrl.get_tx_count() == 2
+    }
+}
+
+test "UDP queue strictly zero-heap @budget(max_heap_allocs: 0)" {
+    assert udp_zero_alloc_roundtrip()
+}

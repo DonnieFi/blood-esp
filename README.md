@@ -8,10 +8,12 @@ Firmware runs bare-metal without ESP-IDF or FreeRTOS (loaded by the board's exis
 
 - [`pac/esp32c6`](pac/esp32c6): Generated ESP32-C6 register addresses, bitmasks, and shifts across 17 peripheral modules (12,769 `u32` constants, `caps: []`), plus [`pac/esp32c6_gen.py`](pac/esp32c6_gen.py) for Espressif headers and CMSIS-SVD files.
 - [`hal/esp_hal`](hal/esp_hal): Pure-Blood bare-metal HAL with refinement-typed `Pin` (`<= 30`) and GDMA `Channel` (`<= 2`), `linear` `DmaTransfer` lifecycle handles, GPIO, open-drain I2C, UART, SYSTIMER/cycle counter, SPI2, GDMA, and an in-memory `SimBus` layer for host tests.
-- [`compiler/ir_pipeline`](compiler/ir_pipeline): Blood IR to RV32IMAC full-LTO retargeter (`retarget_rv32.py`) with automatic Hot-IRAM / Cold-Flash tiering, call-graph hot propagation, and C-ABI/Wasm-intrinsic validation.
+- [`net/blood_net`](net/blood_net): Pure-Blood, `0` `unsafe`, `0`-heap TCP/IP + UDP + DHCP stack (Ethernet, ARP, IPv4, ICMP echo, DHCP server & client, 4-slot TCP, UDP, RFC 1071 checksums, 21 host tests).
+- [`compiler/ir_pipeline`](compiler/ir_pipeline): Blood IR to RV32IMAC full-LTO retargeter (`retarget_rv32.py`) with automatic Hot-IRAM / Cold-Flash tiering, call-graph hot propagation, C-ABI/Wasm-intrinsic validation, and `--wifi` bare-metal wireless builds.
 - [`compiler/rt`](compiler/rt): Bare-metal ESP32-C6 startup (`start.S`), linker script (`esp32c6.ld`, reserving separate 8 KB `.dram0.heap` and 8 KB `.dram0.arena` pools), minimal freestanding runtime (`blood_rt_embedded.c`, 0 B `.data`/`.bss` when unused), and LTO-inlined MMIO/CSR intrinsics (`esp_intrinsics.c`).
-- [`tools/blood-esp`](tools/blood-esp): CLI wrapper for `doctor`, `build`, `flash`, `monitor`, `run`, `size`, and `asm`.
-- [`examples/`](examples/): Runnable ESP32-C6 firmware (`blinky`, `linear_dma_sensor`, `iram_hot_cold`, and `blood_liquid`).
+- [`compiler/wifi_rt`](compiler/wifi_rt): Bare-metal ESP32-C6 Wi-Fi & crash-safe double-buffered QSPI Flash persistence runtime (`start_wifi.S`, preemptive CLINT MSIP scheduler + PLIC IRQs + 16B-aligned heap in `wifi_osi.c`, PHY init in `wifi_phy_c6.c`, A/B CRC-32 Flash store in `flash_store.c`, ROM scripts, and SHA-256-verified `fetch_blobs.py` for Espressif RF blobs — NO ESP-IDF, NO FreeRTOS, NO lwIP).
+- [`tools/blood-esp`](tools/blood-esp): CLI wrapper for `doctor`, `build` (with `--wifi`, `--wifi-stack-kb`, `--ap-ssid`, `--sta-ssid`/`--sta-pass-file`), `flash`, `monitor`, `run`, `size`, and `asm`.
+- [`examples/`](examples/): Runnable ESP32-C6 firmware (`blinky`, `linear_dma_sensor`, `iram_hot_cold`, `blood_liquid`, and `wifi_echo`).
 - [`bench/`](bench/): Reproducible hardware-in-the-loop benchmark suite comparing Blood, `no_std` Safe Rust, and C++20 on physical ESP32-C6 silicon.
 
 ## Example
@@ -87,6 +89,15 @@ Build, inspect, and flash an example to an ESP32-C6 (an explicit `--port` is req
 ```sh
 ./tools/blood-esp run . blood_liquid.main \
     -o build/blood_liquid --name blood_liquid --tiering auto --opt O3 \
+    --port /dev/serial/by-id/<YOUR-ESP32-C6-PORT> --timeout 10
+```
+
+- [`examples/wifi_echo`](examples/wifi_echo): Bare-metal Wi-Fi SoftAP/STA TCP echo server (port `7`) + ARP/ICMP ping + DHCP + crash-safe QSPI Flash boot counter built on `compiler/wifi_rt` + `net/blood_net` (`0` `unsafe`, `0` Blood heap allocations, NO ESP-IDF/FreeRTOS/lwIP). Fetch the pinned Espressif RF blobs once (verified by SHA-256), then build with `--wifi`:
+
+```sh
+python3 compiler/wifi_rt/fetch_blobs.py
+./tools/blood-esp run . wifi_echo.main --wifi \
+    -o build/wifi_echo --name wifi_echo --ap-ssid BLOOD-ESP \
     --port /dev/serial/by-id/<YOUR-ESP32-C6-PORT> --timeout 10
 ```
 

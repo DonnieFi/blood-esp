@@ -1,0 +1,83 @@
+namespace blood_net
+
+// Hot-path RFC 1071 Internet Checksum routines (zero heap, zero `unsafe`, odd-length safe).
+
+/// Accumulate big-endian 16-bit one's-complement sum of `buf[off..off+len]` into `acc`.
+/// Handles odd trailing bytes by zero-padding the low octet per RFC 1071.
+@overflow(wrap)
+pub fn hot_checksum_add(acc: u32, buf: [u8], off: u64, len: u64) -> u32
+    requires off <= buf.len() && len <= buf.len() - off
+{
+    let sum: u32 = acc
+    let pairs: u64 = len >> 1
+    for i in 0..pairs {
+        let idx = off + (i << 1)
+        let word = (buf[idx].to_u32() << 8) | buf[idx + 1].to_u32()
+        sum = sum + word
+    }
+    if (len & 1) != 0 {
+        let last = buf[off + len - 1].to_u32() << 8
+        sum = sum + last
+    }
+    // Fold carries immediately so callers can safely chain arbitrarily many chunks without u32 overflow.
+    let s1 = (sum & 0xFFFF) + (sum >> 16)
+    (s1 & 0xFFFF) + (s1 >> 16)
+}
+
+/// Finalize an accumulated RFC 1071 sum by folding carries and taking the 16-bit one's complement.
+@inline @overflow(wrap)
+pub fn hot_checksum_finish(acc: u32) -> u16 {
+    let s1 = (acc & 0xFFFF) + (acc >> 16)
+    let s2 = (s1 & 0xFFFF) + (s1 >> 16)
+    (~s2 & 0xFFFF).to_u16()
+}
+
+/// Compute the IPv4 header checksum over `buf[off..off+hdr_len]`.
+@inline
+pub fn ipv4_checksum(buf: [u8], off: u64, hdr_len: u64) -> u16
+    requires off <= buf.len() && hdr_len <= buf.len() - off
+{
+    hot_checksum_finish(hot_checksum_add(0, buf, off, hdr_len))
+}
+
+/// Compute the IPv4 pseudo-header 16-bit one's-complement sum for TCP/UDP.
+@inline @overflow(wrap)
+pub fn pseudo_header_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload_len: u16) -> u32 {
+    let s0 = (src.b[0].to_u32() << 8) | src.b[1].to_u32()
+    let s1 = (src.b[2].to_u32() << 8) | src.b[3].to_u32()
+    let d0 = (dst.b[0].to_u32() << 8) | dst.b[1].to_u32()
+    let d1 = (dst.b[2].to_u32() << 8) | dst.b[3].to_u32()
+    s0 + s1 + d0 + d1 + proto.to_u32() + payload_len.to_u32()
+}
+
+/// Compute RFC 1071 transport checksum (TCP or UDP) including the IPv4 pseudo-header.
+@inline
+pub fn transport_checksum(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: u8,
+    buf: [u8],
+    off: u64,
+    len: u64,
+) -> u16
+    requires off <= buf.len() && len <= buf.len() - off && len <= 65535
+{
+    let acc = pseudo_header_sum(src, dst, proto, len.to_u16())
+    let sum = hot_checksum_add(acc, buf, off, len)
+    hot_checksum_finish(sum)
+}
+
+/// Compute UDP TX checksum (RFC 768: transmit `0xFFFF` if computed checksum is `0x0000`).
+@inline
+pub fn udp_tx_checksum(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    buf: [u8],
+    off: u64,
+    len: u64,
+) -> u16
+    requires off <= buf.len() && len <= buf.len() - off && len <= 65535
+{
+    let c = transport_checksum(src, dst, IP_PROTO_UDP, buf, off, len)
+    if c == 0 { 0xFFFF } else { c }
+}

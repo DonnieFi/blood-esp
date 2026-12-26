@@ -170,6 +170,14 @@ def cmd_build(args: argparse.Namespace) -> int:
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
         opt_label=args.opt_label,
+        wifi=args.wifi,
+        wifi_stack_kb=args.wifi_stack_kb,
+        ap_ssid=args.ap_ssid,
+        sta_ssid=args.sta_ssid,
+        sta_pass_file=Path(args.sta_pass_file).resolve() if args.sta_pass_file else None,
+        blobs_dir=Path(args.blobs_dir).resolve() if args.blobs_dir else None,
+        alwaysinline_patterns=args.alwaysinline_fn,
+        app_name=args.app_name,
     )
     if args.json:
         print(json.dumps(asdict(stats), indent=2))
@@ -210,6 +218,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
         opt_label=args.opt_label,
+        wifi=args.wifi,
+        wifi_stack_kb=args.wifi_stack_kb,
+        ap_ssid=args.ap_ssid,
+        sta_ssid=args.sta_ssid,
+        sta_pass_file=Path(args.sta_pass_file).resolve() if args.sta_pass_file else None,
+        blobs_dir=Path(args.blobs_dir).resolve() if args.blobs_dir else None,
+        alwaysinline_patterns=args.alwaysinline_fn,
+        app_name=args.app_name,
     )
     print(f"Built {stats.bin_path} in {stats.total_ms:.0f} ms; flashing {args.port}...")
     flash_bin(Path(stats.bin_path), args.port, baud=args.baud)
@@ -269,8 +285,16 @@ def main() -> int:
         p.add_argument("--iram-fn", action="append", default=[])
         p.add_argument("--flash-fn", action="append", default=[])
         p.add_argument("--noinline-fn", action="append", default=[])
+        p.add_argument("--alwaysinline-fn", action="append", default=[], help="Substring pattern promoting matching @blood$... functions to alwaysinline")
         p.add_argument("--keep-ir", action="store_true")
         p.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
+        p.add_argument("--wifi", action="store_true", help="Enable bare-metal ESP32-C6 Wi-Fi + QSPI Flash runtime and RF blobs")
+        p.add_argument("--wifi-stack-kb", type=int, default=64, help="Wi-Fi main stack size in KiB (16..256, default 64)")
+        p.add_argument("--ap-ssid", default=None, help="Override default SoftAP SSID (Wi-Fi mode)")
+        p.add_argument("--sta-ssid", default=None, help="Connect in Wi-Fi STA mode to this SSID (Wi-Fi mode)")
+        p.add_argument("--sta-pass-file", default=None, help="Path to file containing Wi-Fi STA passphrase (never logged)")
+        p.add_argument("--blobs-dir", default=None, help="Directory containing the 12 Espressif ESP32-C6 Wi-Fi RF .a blobs")
+        p.add_argument("--app-name", default=None, help="Optional BLOOD_ESP_APP_NAME string for esp_app_desc_t")
         p.add_argument("--json", action="store_true")
 
     pb = sub.add_parser("build", help="Compile Blood package to ESP32-C6 RV32IMAC ELF + .bin")

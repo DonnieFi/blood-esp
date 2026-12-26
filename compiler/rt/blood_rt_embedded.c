@@ -101,6 +101,9 @@ ESP_IRAM_ATTR void free(void *p) {
 }
 
 ESP_IRAM_ATTR void *calloc(size_t count, size_t size) {
+    if (count != 0u && size > (size_t)UINT32_MAX / count) {
+        return (void *)0;
+    }
     uint32_t total = (uint32_t)(count * size);
     void *p = blood_alloc(total, 8u);
     if (p) {

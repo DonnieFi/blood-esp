@@ -91,7 +91,17 @@ def test_flash_only_tiering() -> None:
     assert '.iram1.text' not in out
 
 
+def test_lld_command_flavor_handling() -> None:
+    ld_cmd = r.build_lld_cmd("/usr/bin/ld.lld", Path("esp32c6.ld"), [Path("a.o")], Path("out.elf"))
+    assert "-flavor" not in ld_cmd
+    assert ld_cmd[:3] == ["/usr/bin/ld.lld", "--gc-sections", "-T"]
+
+    rust_cmd = r.build_lld_cmd("/opt/rust/bin/rust-lld", Path("esp32c6.ld"), [Path("a.o")], Path("out.elf"))
+    assert rust_cmd[:4] == ["/opt/rust/bin/rust-lld", "-flavor", "gnu", "--gc-sections"]
+
+
 if __name__ == "__main__":
     test_retarget_hot_cold_and_grammar()
     test_flash_only_tiering()
+    test_lld_command_flavor_handling()
     print("OK: all retarget_rv32 unit tests passed")

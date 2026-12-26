@@ -101,6 +101,33 @@ def find_rust_lld() -> str:
     raise FileNotFoundError("Could not locate `ld.lld` or `rust-lld`")
 
 
+def find_esptool() -> str:
+    for candidate in [
+        os.environ.get("BLOOD_ESP_ESPTOOL"),
+        shutil.which("esptool"),
+        shutil.which("esptool.py"),
+    ]:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    raise FileNotFoundError("Could not locate `esptool` or `esptool.py`")
+
+
+def build_lld_cmd(
+    lld_bin: str,
+    linker_script: Path,
+    inputs: list[Path],
+    out_elf: Path,
+) -> list[str]:
+    cmd = [lld_bin]
+    # Only `rust-lld` / `lld` take `-flavor gnu`; `ld.lld` is already GNU-flavored and rejects `-flavor`.
+    if not Path(lld_bin).name.startswith("ld.lld"):
+        cmd.extend(["-flavor", "gnu"])
+    cmd.extend(["--gc-sections", "-T", str(linker_script)])
+    cmd.extend(str(p) for p in inputs)
+    cmd.extend(["-o", str(out_elf)])
+    return cmd
+
+
 def run_cmd(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None) -> str:
     res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     if res.returncode != 0:
@@ -827,6 +854,7 @@ def build_blood_esp32c6(
     rt_dir = repo_root / "compiler" / "rt"
     blood_bin = find_blood_bin()
     rust_lld = find_rust_lld()
+    esptool_bin = find_esptool()
 
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / f".work_{name}"
@@ -1042,21 +1070,10 @@ def build_blood_esp32c6(
     llc_cmd.extend([str(opt_bc), "-o", str(app_o)])
     run_cmd(llc_cmd)
 
-    run_cmd([
-        rust_lld,
-        "-flavor",
-        "gnu",
-        "--gc-sections",
-        "-T",
-        str(rt_dir / "esp32c6.ld"),
-        str(start_o),
-        str(app_o),
-        "-o",
-        str(elf_path),
-    ])
+    run_cmd(build_lld_cmd(rust_lld, rt_dir / "esp32c6.ld", [start_o, app_o], elf_path))
 
     run_cmd([
-        "esptool",
+        esptool_bin,
         "--chip",
         "esp32c6",
         "elf2image",

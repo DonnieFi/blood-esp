@@ -65,7 +65,7 @@ pub fn decode_12bit(msb: u8, lsb: u8) -> i32 {
     signed32 >> 4
 }
 
-/// Read signed 12-bit `(x, y, z)` acceleration (`~1024 = 1.0 g` in ±2g mode).
+/// Read signed 12-bit `(x, y, z)` acceleration (`~512 = 1.0 g` in ±4g mode).
 pub fn read_accel(bus: esp_hal.i2c.Bus, dev: Device) -> Option<Accel> needs { esp_hal.EspBus } {
     if !dev.present {
         return .None

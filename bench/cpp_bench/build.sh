@@ -6,9 +6,24 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RT_DIR="$ROOT_DIR/compiler/rt"
 BUILD_DIR="$SCRIPT_DIR/build"
 
-RUST_LLD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-if [[ ! -x "$RUST_LLD" ]]; then
-    echo "ERROR: rust-lld not found at $RUST_LLD" >&2
+LLD_CMD=()
+if command -v ld.lld >/dev/null 2>&1; then
+    LLD_CMD=(ld.lld)
+elif command -v rustc >/dev/null 2>&1; then
+    HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+    RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
+    if [[ -x "$RUST_LLD" ]]; then
+        LLD_CMD=("$RUST_LLD" -flavor gnu)
+    fi
+fi
+if [[ ${#LLD_CMD[@]} -eq 0 ]]; then
+    echo "ERROR: neither ld.lld nor rust-lld found" >&2
+    exit 1
+fi
+
+ESPTOOL="$(command -v esptool || command -v esptool.py || true)"
+if [[ -z "$ESPTOOL" ]]; then
+    echo "ERROR: esptool not found in PATH" >&2
     exit 1
 fi
 
@@ -61,8 +76,8 @@ build_variant() {
         "$BUILD_DIR/${name}_linked.bc" \
         -o "$BUILD_DIR/${name}_lto.o"
 
-    # Link with shared ESP32-C6 linker script via rust-lld
-    "$RUST_LLD" -flavor gnu \
+    # Link with shared ESP32-C6 linker script
+    "${LLD_CMD[@]}" \
         -T "$RT_DIR/esp32c6.ld" \
         --gc-sections \
         -Map="$BUILD_DIR/${name}.map" \
@@ -72,7 +87,7 @@ build_variant() {
         -o "$BUILD_DIR/${name}.elf"
 
     # Convert ELF to flashable ESP32-C6 image (NO serial/flashing!)
-    esptool --chip esp32c6 elf2image \
+    "$ESPTOOL" --chip esp32c6 elf2image \
         --flash-mode dio --flash-freq 80m --flash-size 16MB \
         -o "$BUILD_DIR/${name}.bin" \
         "$BUILD_DIR/${name}.elf"

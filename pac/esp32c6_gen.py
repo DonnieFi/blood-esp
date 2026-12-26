@@ -25,10 +25,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-DEFAULT_HEADERS_DIR = (
-    "/home/nick/.platformio/packages/framework-arduinoespressif32-libs/"
-    "esp32c6/include/soc/esp32c6/register/soc"
-)
+def default_headers_dir() -> Path:
+    idf_path = os.environ.get("IDF_PATH")
+    if idf_path:
+        cand = Path(idf_path) / "components" / "soc" / "esp32c6" / "register" / "soc"
+        if cand.is_dir():
+            return cand
+    return (
+        Path.home()
+        / ".platformio"
+        / "packages"
+        / "framework-arduinoespressif32-libs"
+        / "esp32c6"
+        / "include"
+        / "soc"
+        / "esp32c6"
+        / "register"
+        / "soc"
+    )
+
+
+def sanitize_display_path(p: Path) -> str:
+    try:
+        rel = p.resolve().relative_to(Path.home().resolve())
+        return f"~/{rel.as_posix()}"
+    except ValueError:
+        return str(p)
 
 BLOOD_KEYWORDS = {
     "as", "assert", "break", "bundle", "catch", "const", "continue", "default",
@@ -688,7 +710,7 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--headers-dir",
         type=Path,
-        default=Path(DEFAULT_HEADERS_DIR),
+        default=default_headers_dir(),
         help="Directory containing Espressif reg_base.h and *_reg.h headers.",
     )
     parser.add_argument(
@@ -714,10 +736,10 @@ def main(argv: Sequence[str]) -> int:
 
     if args.svd is not None:
         stats = generate_from_svd(args.svd, args.out_dir)
-        source_desc = str(args.svd)
+        source_desc = sanitize_display_path(args.svd)
     else:
         stats = generate_from_headers(args.headers_dir, args.out_dir)
-        source_desc = str(args.headers_dir)
+        source_desc = sanitize_display_path(args.headers_dir)
 
     write_package_files(args.out_dir, stats, source_desc)
     total = sum(stats.values())

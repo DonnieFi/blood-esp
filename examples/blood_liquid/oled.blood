@@ -90,9 +90,8 @@ priv fn lock_window_fast(bus: esp_hal.i2c.Bus, addr: u8, c0: u8, c1: u8, p0: u8,
     ok
 }
 
-/// Single-bbox dirty-delta flush: computes ONE tight `[p_min..p_max] x [c_min..c_max]` changed
-/// rectangle across all 8 pages, issues ONE window lock, and streams ONLY changed bytes inside
-/// ONE continuous unrolled IRAM `hot_write_burst` (never slower than full-screen; ~35 us when idle!).
+/// Contiguous-band dirty-delta flush: scans all 8 pages for changed column spans, groups adjacent
+/// dirty pages into minimal rectangular bands, and streams each band in one `hot_write_burst`.
 @overflow(wrap)
 pub fn flush_dirty(
     cmd_bus: esp_hal.i2c.Bus,

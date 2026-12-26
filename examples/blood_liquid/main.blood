@@ -1,7 +1,7 @@
 namespace blood_liquid
 
-// Interactive `BLOOD` DOOM-Logo -> High-Speed FLIP+PBD Water Demo on ESP32-C6
-// (pure Blood, zero `unsafe`, zero heap, `0 B` static SRAM, decoupled 75 Hz fixed-timestep).
+// Interactive `BLOOD` DOOM-Logo -> High-Speed FLIP Water Demo on ESP32-C6
+// (pure Blood, zero `unsafe`, zero heap, `0 B` static SRAM, decoupled 100 Hz fixed-timestep).
 //
 // Breadboard-safe wiring (ALL on the ONE accessible side of ESP32-C6; avoids GPIO9, 18-23, 15, 3, 2, TX/RX):
 //   - Shared I2C bus (both 0.96" NFP1315-157B OLED & blue MMA8452Q accelerometer):
@@ -229,7 +229,7 @@ pub fn main() -> u8 {
                 ui_changed = true
             }
 
-            // 2. Decoupled 75 Hz fixed-timestep physics catch-up!
+            // 2. Decoupled 100 Hz fixed-timestep physics catch-up!
             // Both 2x2 and 1x1 ALWAYS move at identical real-world speed regardless of display FPS.
             let steps: u32 = 0
 
@@ -309,11 +309,7 @@ pub fn main() -> u8 {
                         esp_hal.uart.write_str("MMA8452Q_HOTPLUG_OK addr=0x")
                         esp_hal.uart.write_hex8(accel_dev.addr)
                         esp_hal.uart.write_line("")
-                        if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a0) {
-                            let ay_abs = if a0.y < 0 { 0 - a0.y } else { a0.y }
-                            let az_abs = if a0.z < 0 { 0 - a0.z } else { a0.z }
-                            orient = if ay_abs >= az_abs { 0 } else { 4 }
-                        }
+                        orient = 0
                     }
                 }
 
@@ -536,7 +532,7 @@ test "FLIP+PBD 300-frame anti-merging, translational bottle-shake & calm settle 
     blood_liquid.fluid.hot_render(s2, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
     let l2_b = count_lit(fb)
 
-    // 2. Test 1x1 mode (default, 1,292 particles): calm settle + flat bottle shake + 300 slosh frames!
+    // 2. Test 1x1 mode (default, 1,354 particles): calm settle + flat bottle shake + 300 slosh frames!
     let s1 = blood_liquid.fluid.Sim.new()
     blood_liquid.fluid.trigger_toggle(mut s1)
     for _ in 0..450u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }

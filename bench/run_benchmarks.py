@@ -18,6 +18,7 @@ import json
 import os
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -131,10 +132,17 @@ def count_bounds_and_trap_calls(elf_path: Path) -> dict[str, int]:
     }
 
 
+def find_esptool() -> str:
+    for cand in (os.environ.get("BLOOD_ESP_ESPTOOL"), shutil.which("esptool"), shutil.which("esptool.py")):
+        if cand and os.path.isfile(cand):
+            return cand
+    raise FileNotFoundError("Could not locate `esptool` or `esptool.py`")
+
+
 def flash_and_capture(bin_path: Path, port: str, runs: int = 3) -> tuple[list[dict[str, tuple[int, str]]], list[str]]:
     subprocess.run(
         [
-            "esptool",
+            find_esptool(),
             "--chip",
             "esp32c6",
             "--port",

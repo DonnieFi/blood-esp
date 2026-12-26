@@ -3,7 +3,7 @@
 Auto-generated register addresses, bitmasks (`*_M`), field value masks (`*_V`), and bit shifts (`*_S`)
 for the Espressif **ESP32-C6** (RISC-V RV32IMAC).
 
-- **Source:** `/home/nick/.platformio/packages/framework-arduinoespressif32-libs/esp32c6/include/soc/esp32c6/register/soc`
+- **Source:** `~/.platformio/packages/framework-arduinoespressif32-libs/esp32c6/include/soc/esp32c6/register/soc` (or `$IDF_PATH/components/soc/esp32c6/register/soc`)
 - **Generator:** [`pac/esp32c6_gen.py`](../esp32c6_gen.py)
 - **Capabilities:** `caps: []` (pure compile-time `u32` constants, zero host access, zero runtime overhead)
 - **Total generated constants:** 12769

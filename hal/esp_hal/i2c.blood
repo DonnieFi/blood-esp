@@ -6,7 +6,7 @@ namespace esp_hal.i2c
 /// - Works on any two refinement-checked `esp_hal.gpio.Pin`s (`0..=30`) with zero `unsafe`.
 /// - Implements strict I2C Repeated Start (`Sr`), required by sensors like NXP `MMA8452Q`.
 /// - Dual-speed: cycle-accurate 400 kHz Fast-Mode for sensors (`half_period_cycles = 180`)
-///   and ~750–800 kHz Turbo mode (`half_period_cycles = 45`) for 60+ FPS SSD1306 OLED flushes.
+///   and ~1.9 MHz APB-paced Turbo mode (`half_period_cycles = 0`) for 100 FPS SSD1306/SSD1315 OLED flushes.
 /// - Zero heap allocations and 100% testable under `provide { esp_hal.SimBus }`.
 @derive(Copy, Eq)
 pub struct Bus {

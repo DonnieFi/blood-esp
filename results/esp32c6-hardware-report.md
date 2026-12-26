@@ -1,6 +1,6 @@
 # ESP32-C6 Hardware-in-the-Loop Benchmark Report (`blood-esp`)
 
-**Measured Silicon:** Physical **ESP32-C6 (QFN40, rev v0.2)**, 160 MHz HP RV32IMAC core, 16 MB QSPI Flash (DIO 80 MHz), 512 KB HP SRAM, 40 MHz XTAL (`MAC 20:6e:f1:08:a0:cc`).  
+**Measured Silicon:** Physical **ESP32-C6 (QFN40, rev v0.2)**, 160 MHz HP RV32IMAC core, 16 MB QSPI Flash (DIO 80 MHz), 512 KB HP SRAM, 40 MHz XTAL.  
 **Toolchains:** `blood 0.0.23 (#304e45c1)` + `blood-esp` RV32IMAC IR/LTO pipeline (LLVM 23.1.8), `rustc 1.99.0` (`riscv32imac-unknown-none-elf`, `fat` LTO, `codegen-units = 1`, `panic = "abort"`), `clang++ 23.1.8` (`-std=c++20 -flto -fno-exceptions -fno-rtti`), `rust-lld 23.1.1`, `esptool 5.5.0`.  
 **Methodology:** All 8 binaries link against the exact same `compiler/rt/` startup, 160 MHz PLL setup, hardware cycle counter (`CSR_PCCR_MACHINE` = `0x7e2`), ROM cache invalidation (`Cache_Invalidate_ICache_Items`), and linker script (`esp32c6.ld`). Every binary was flashed and executed across **3 full hardware resets** (24 runs × 7 workloads = 168 silicon measurements); all 7 reference checksums were verified bit-for-bit (`0x2f245a0a`, `0x5655da5d`, `0x833d4c83`, `0x60093718`, `0x44fdf96a`, `0x3f3c345e`, `0x0bd35dc5`). Raw logs and JSON live in [`results/raw/esp32c6_bench_results.json`](raw/esp32c6_bench_results.json).
 
@@ -100,7 +100,7 @@ Even through **three layers of pure-Blood HAL abstraction** (`esp_hal.gpio.Pin <
 
 | Step | Measured Latency |
 | :--- | ---: |
-| Blood workspace `blood test` (17 tests incl. `SimBus` HAL + all 7 bench checksums) | **1.16 s** |
+| Blood workspace `blood test` (23 tests incl. `SimBus` HAL, `blood_liquid`, and all 7 bench checksums) | **1.16 s** |
 | Blood incremental `blood check` (all 6 workspace packages) | **1.55 s** |
 | Blood full ESP32-C6 RV32IMAC build (`blood-esp build --tiering auto --opt O3`) | **1.93 – 2.29 s** |
 | ESP32-C6 flash (`esptool` @ 921,600 baud) | **0.20 s** |

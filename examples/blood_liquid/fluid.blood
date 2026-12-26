@@ -7,7 +7,7 @@ namespace blood_liquid.fluid
 /// 1. **External Forces** (lively real-water gravity ~550 px/s^2 + 3-axis bottle-shake impulse)
 /// 2. **Fast Mul-Free `push_apart_fast`** (spatial-hash micro-separation -> **100% constant liquid
 ///    volume forever; zero particle merging/disappearing even after 10+ minutes idle!**)
-/// 3. **Non-Sticky Symmetric SSOR MAC-Grid Pressure Projection** (`div(v) = 0`, 8 sweeps, **free-surface
+/// 3. **Non-Sticky Symmetric SSOR MAC-Grid Pressure Projection** (`div(v) = 0`, 6 sweeps, **free-surface
 ///    & wall cavitation clamp `p >= 0`** -> **ZERO sticky-wall suction!** Water detaches instantly from
 ///    walls/ceiling when tilted, pours freely, and builds crisp curling waves on impact!)
 /// 4. **94% FLIP / 6% PIC Gather** (`>> 8` ultra-low water drag -> energetic multi-bounce slosh waves!)
@@ -542,7 +542,7 @@ priv fn push_apart_1x1(mut sim: Sim, n: u64) requires n <= MAX_PARTICLES {
     }
 
     // Alternating half-batch (even ticks: i=0,2,4...; odd ticks: i=1,3,5...) + alternating right/down!
-    // Every pair pushes BOTH particles symmetrically against all 1,292 hashed neighbors -> 50 Hz full
+    // Every pair pushes BOTH particles symmetrically against all 1,354 hashed neighbors -> 50 Hz full
     // separation per particle (100% constant volume over 1,000+ frames!) at HALF the cycle cost!
     let check_right = (sim.phase_ticks & 2) == 0
     let i: u64 = (sim.phase_ticks & 1).to_u64()
@@ -713,7 +713,7 @@ priv fn p2g_mac(mut sim: Sim, n: u64, acc_x: i32, acc_y: i32, splash_n: i32) -> 
     (y_min, y_max)
 }
 
-/// STAGE 3 (Zero-spill IRAM kernel): 8 NON-STICKY Symmetric SOR (SSOR) incompressible Navier-Stokes
+/// STAGE 3 (Zero-spill IRAM kernel): 6 NON-STICKY Symmetric SOR (SSOR) incompressible Navier-Stokes
 /// pressure sweeps!
 ///
 /// **CRITICAL FREE-SURFACE CAVITATION CLAMP (`p >= 0` on walls & free surface):**
@@ -1287,7 +1287,7 @@ pub fn hot_render(sim: Sim, mut fb: [u8], hud: Hud) requires fb.len() >= 1024 {
             let n = sim.count
             if n > MAX_PARTICLES { return }
             if sim.is_1x1 {
-                // Crisp high-res 1x1 water: plot all 1,292 evenly-spaced particles + 1 SWAR hole-close!
+                // Crisp high-res 1x1 water: plot all 1,354 evenly-spaced particles + 1 SWAR hole-close!
                 for i in 0..n {
                     plot_fast(mut fb, sim.x[i].to_i32() >> 7, sim.y[i].to_i32() >> 7)
                 }

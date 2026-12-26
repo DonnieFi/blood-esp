@@ -41,12 +41,117 @@ RV32_TRIPLE = 'target triple = "riscv32-unknown-none-elf"'
 RV32_CPU = "generic-rv32"
 RV32_FEATURES = "+32bit,+a,+c,+i,+m,+relax,+zaamo,+zalrsc,+zca,+zicsr,+zifencei,+zmmul"
 
-DEFINE_HEADER_RE = re.compile(
-    r"^(define\s+.*?@(?:\"[^\"]+\"|[A-Za-z0-9_$.\-]+)\([^)]*\))([^{]*)\{\s*$"
-)
 FUNC_NAME_RE = re.compile(r"@(?:\"([^\"]+)\"|([A-Za-z0-9_$.\-]+))\(")
 LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):")
 BRANCH_LABEL_RE = re.compile(r"label\s+%([A-Za-z0-9_$.]+)")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+GLOBAL_DEF_PREFIX_RE = re.compile(r"^(@(?:\"[^\"]+\"|[A-Za-z0-9_$.\-]+)\s*=\s*)(.*)$")
+CALL_TARGET_RE = re.compile(r"@(?:\"([^\"]+)\"|([A-Za-z0-9_$.\-]+))\(")
+
+
+def split_define_header(line: str) -> tuple[str, str] | None:
+    """
+    Parse an LLVM `define ... @name(params...) [attrs...] {` header with balanced
+    parentheses so nested param attrs like `ptr byval(i64) align 8` are preserved intact.
+    """
+    if not line.startswith("define ") or not line.rstrip().endswith("{"):
+        return None
+    m = FUNC_NAME_RE.search(line)
+    if not m:
+        return None
+    open_paren = m.end() - 1
+    depth = 0
+    in_quote = False
+    close_paren = -1
+    for idx in range(open_paren, len(line)):
+        ch = line[idx]
+        if ch == '"' and (idx == 0 or line[idx - 1] != "\\"):
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_paren = idx
+                    break
+    if close_paren == -1:
+        return None
+    brace_idx = line.rfind("{")
+    if brace_idx <= close_paren:
+        return None
+    return line[: close_paren + 1], line[close_paren + 1 : brace_idx]
+
+
+def strip_global_thread_local(line: str) -> str:
+    """
+    Strip `thread_local(...)` / `thread_local` ONLY from the linkage/modifier prefix
+    of an LLVM global definition — never inside string constants (`c"..."`).
+    """
+    m = GLOBAL_DEF_PREFIX_RE.match(line)
+    if not m:
+        return line
+    lhs, rhs = m.group(1), m.group(2)
+    # Only touch modifiers before `global` / `constant`
+    kw_m = re.search(r"\b(global|constant)\b", rhs)
+    if not kw_m:
+        return line
+    prefix = rhs[: kw_m.start()]
+    rest = rhs[kw_m.start() :]
+    if "thread_local" not in prefix:
+        return line
+    prefix = re.sub(r"\bthread_local\([^)]*\)\s*", "", prefix)
+    prefix = re.sub(r"\bthread_local\s+", "", prefix)
+    return f"{lhs}{prefix}{rest}"
+
+
+def validate_c_abi_decl(line: str) -> None:
+    """
+    Reject external C FFI declarations whose wasm32 ABI lowering is incompatible
+    with RV32 ILP32 (e.g., aggregate byval/sret or struct/array values by value).
+    """
+    if not line.startswith("declare "):
+        return
+    fname = extract_func_name(line)
+    if (
+        not fname
+        or fname.startswith("llvm.")
+        or fname.startswith("__blood_")
+        or fname.startswith("blood$")
+    ):
+        return
+    if re.search(r"\b(?:byval|sret)\s*\(", line):
+        raise RuntimeError(
+            f"Unsupported C FFI aggregate ABI in wasm32->RV32 retargeting for @{fname}: "
+            f"wasm32 and RV32 ILP32 disagree on byval/sret struct passing (`{line.strip()}`)"
+        )
+    m = FUNC_NAME_RE.search(line)
+    if m:
+        ret_part = line[len("declare ") : m.start()]
+        if "{" in ret_part or "[" in ret_part:
+            raise RuntimeError(
+                f"Unsupported aggregate C FFI return type in wasm32->RV32 retargeting for @{fname}: "
+                f"`{line.strip()}`"
+            )
+        # Check parameter list for direct aggregate types `{...}` or `[N x T]`
+        open_p = m.end() - 1
+        params = line[open_p:]
+        if "{" in params or "[" in params:
+            raise RuntimeError(
+                f"Unsupported aggregate C FFI parameter type in wasm32->RV32 retargeting for @{fname}: "
+                f"`{line.strip()}`"
+            )
+
+
+def extract_short_func_name(mangled: str) -> str:
+    """Extract the unqualified Blood function name from `@blood$pkg_ns.fn_name$hash`."""
+    base = mangled.split("$")
+    if len(base) >= 2 and base[0] == "blood":
+        qual = base[1]
+        if "." in qual:
+            return qual.rsplit(".", 1)[1]
+        return qual
+    return mangled
 
 
 @dataclass
@@ -196,14 +301,15 @@ def body_has_loop_backedge(body_lines: list[str]) -> bool:
 
 
 def is_cold_heuristic(name: str, attrs: str) -> bool:
-    low = name.lower()
     if "cold" in attrs or "noreturn" in attrs:
         return True
+    low_full = name.lower()
+    if any(tok in low_full for tok in ("__blood_trap", "__blood_blame", "__blood_fail")):
+        return True
+    short = extract_short_func_name(name).lower()
+    if short == "main":
+        return True
     cold_tokens = (
-        "__blood_trap",
-        "__blood_blame",
-        "__blood_fail",
-        ".main$",
         "bench_report",
         "uart_",
         "print",
@@ -213,12 +319,12 @@ def is_cold_heuristic(name: str, attrs: str) -> bool:
         "cold_",
         "flash_",
     )
-    return any(tok in low for tok in cold_tokens)
+    return any(tok in short for tok in cold_tokens)
 
 
 def is_explicit_hot(name: str, iram_patterns: list[str]) -> bool:
-    low = name.lower()
-    if any(tok in low for tok in ("hot_", "iram_", "isr_")):
+    short = extract_short_func_name(name).lower()
+    if any(short.startswith(tok) for tok in ("hot_", "iram_", "isr_")):
         return True
     for pat in iram_patterns:
         if pat in name:
@@ -623,64 +729,63 @@ def retarget_blood_shard(
     overflow_traps = 0
 
     lines = ir_text.splitlines()
-    out: list[str] = []
+    # Pass 1: parse top-level lines and function definitions cleanly with balanced parens
+    items: list[tuple[str, object]] = []
+    wasm_live_uses: list[str] = []
     i = 0
     n = len(lines)
 
     while i < n:
         line = lines[i]
 
-        # 1. Target datalayout & triple
         if line.startswith("target datalayout ="):
-            out.append(RV32_DATALAYOUT)
+            items.append(("raw", RV32_DATALAYOUT))
             i += 1
             continue
         if line.startswith("target triple ="):
-            out.append(RV32_TRIPLE)
+            items.append(("raw", RV32_TRIPLE))
             i += 1
             continue
-
-        # 2. Rewrite attribute groups (#0 = { ... }) for RV32IMAC (EXACT feature parity with Clang!)
         if line.startswith("attributes #"):
             nl = line
             nl = re.sub(r'"target-cpu"="[^"]*"', f'"target-cpu"="{RV32_CPU}"', nl)
             nl = re.sub(r'"target-features"="[^"]*"', f'"target-features"="{target_features}"', nl)
             nl = nl.replace('"frame-pointer"="non-leaf"', '"frame-pointer"="none"')
             nl = nl.replace('"frame-pointer"="all"', '"frame-pointer"="none"')
-            # Drop wasm "no-builtins" only? Keep nounwind, drop wasm fp attributes if any
-            out.append(nl)
+            items.append(("raw", nl))
             i += 1
             continue
 
-        # 3. Strip thread_local(...) for single-core ESP32-C6 HP CPU (zero TLS tax)
-        if "thread_local" in line:
-            line = re.sub(r"\bthread_local\([^)]*\)\s*", "", line)
-            line = re.sub(r"\bthread_local\s+", "", line)
-
-        # 4. Strip @__blood_buf_empty align 64 -> align 8 to match blood_rt_embedded.c
-        if "@__blood_buf_empty" in line and "align 64" in line:
-            line = line.replace("align 64", "align 8")
-
-        # 5. Strip wasm-only llvm.wasm.* declarations if any
-        if "llvm.wasm." in line and line.startswith("declare "):
+        if line.startswith("declare "):
+            if "llvm.wasm." in line:
+                # Keep wasm intrinsic declarations intact through llvm-link + globaldce;
+                # post-DCE verification rejects any live @llvm.wasm.* that survives dead-code elimination.
+                items.append(("raw", line))
+                i += 1
+                continue
+            validate_c_abi_decl(line)
+            items.append(("raw", line))
             i += 1
             continue
 
-        # 6. Function definitions -> apply Hot-IRAM / Cold-Flash tiering
-        m = DEFINE_HEADER_RE.match(line)
-        if m:
-            header_prefix, header_attrs = m.group(1), m.group(2)
-            fname = extract_func_name(line)
+        if line.startswith("@"):
+            items.append(("raw", strip_global_thread_local(line)))
+            i += 1
+            continue
+
+        hdr = split_define_header(line)
+        if hdr is not None:
+            header_prefix, header_attrs = hdr
+            fname = extract_func_name(header_prefix)
             body: list[str] = []
             i += 1
             while i < n:
                 bline = lines[i]
-                if "thread_local" in bline:
-                    bline = re.sub(r"\bthread_local\([^)]*\)\s*", "", bline)
-                    bline = re.sub(r"\bthread_local\s+", "", bline)
+                if is_user_shard and "@llvm.wasm." in bline:
+                    wasm_live_uses.append(f"{fname}: {bline.strip()}")
                 if "@llvm.threadlocal.address.p0(" in bline:
                     bline = re.sub(
-                        r"call\s+ptr\s+@llvm\.threadlocal\.address\.p0\((?:ptr\s+(?:nonnull\s+)?)(@[^)]+)\)",
+                        r"call\s+ptr\s+@llvm\.threadlocal\.address\.p0\(\s*ptr(?:\s+(?:nonnull|noundef|align\s+\d+))*\s+(@[^),\s]+)\s*\)",
                         r"getelementptr i8, ptr \1, i32 0",
                         bline,
                     )
@@ -693,112 +798,196 @@ def retarget_blood_shard(
                 i += 1
                 if bline.strip() == "}":
                     break
-
-            body_text = "\n".join(body)
-            force_flash = any(p in fname for p in flash_patterns)
-            force_noinline = any(p in fname for p in noinline_patterns)
-            explicit_hot = is_explicit_hot(fname, iram_patterns)
-            # Detect cold I/O / console / formatting functions automatically
-            calls_cold_io = ("@esp_uart_" in body_text) or ("@esp_bench_report" in body_text) or ("@ets_printf" in body_text)
-            cold = is_cold_heuristic(fname, header_attrs) or calls_cold_io
-            has_loop = body_has_loop_backedge(body)
-
-            # Only mark functions as cold+minsize+noinline when they are genuinely cold
-            # (init, main, traps, UART/printing). Keep small leaf helpers AND explicit `@inline`
-            # functions (`alwaysinline`/`inlinehint`) freely inlineable so Hot-IRAM loops inline
-            # them down to zero-overhead RV32 instructions without ever jumping to slow XIP Flash!
-            has_explicit_inline = ("alwaysinline" in header_attrs) or ("inlinehint" in header_attrs)
-            is_small_leaf = (
-                (((not has_loop) and (len(body) <= 60)) or has_explicit_inline)
-                and (not cold)
-                and (not force_noinline)
-            )
-
-            section: str | None = None
-            add_minsize = False
-
-            if tiering == "flash":
-                section = ".flash.text"
-                add_minsize = cold
-            elif tiering == "iram":
-                if force_flash or cold:
-                    section = ".flash.text"
-                    add_minsize = True
-                else:
-                    section = ".iram1.text"
-            else:  # "auto": Automatic Hot-IRAM / Cold-Flash Tiering!
-                if force_flash:
-                    section = ".flash.text"
-                    add_minsize = False
-                elif explicit_hot:
-                    section = ".iram1.text"
-                    add_minsize = False
-                elif cold:
-                    section = ".flash.text"
-                    add_minsize = True
-                elif is_user_shard and has_loop:
-                    section = ".iram1.text"
-                    add_minsize = False
-                elif is_small_leaf:
-                    # Leave freely inlineable; if not inlined, lives in .flash.text
-                    section = ".flash.text"
-                    add_minsize = False
-                else:
-                    section = ".flash.text"
-                    add_minsize = True
-
-            if force_all_minsize and not is_small_leaf:
-                add_minsize = True
-
-            # CRITICAL CROSS-TIER PROTECTION:
-            # Explicit hot entry kernels (`hot_*`/`iram_*`/`isr_*`) and non-`@inline` IRAM loops
-            # get `noinline` so cold `.flash.text` callers (like `main`) cannot pull them out of
-            # zero-wait-state IRAM into XIP Flash.
-            # Internal helpers explicitly marked `@inline` (`alwaysinline`/`inlinehint`) stay
-            # freely inlineable into their `.iram1.text` callers (zero register-spill call tax!).
-            if section == ".iram1.text" and is_user_shard:
-                if explicit_hot or (has_loop and not has_explicit_inline):
-                    force_noinline = True
-
-            if is_user_shard:
-                if section == ".iram1.text":
-                    hot_funcs.append(fname)
-                else:
-                    cold_funcs.append(fname)
-
-            new_header = transform_function_header(
-                header_prefix, header_attrs, section, add_minsize, force_noinline=force_noinline
-            )
-            out.append(new_header)
-            out.extend(body)
+            items.append(("fn", (header_prefix, header_attrs, fname, body)))
             continue
 
-        out.append(line)
+        items.append(("raw", line))
         i += 1
+
+    if wasm_live_uses:
+        raise RuntimeError(
+            "Unsupported @llvm.wasm.* intrinsic call(s) in RV32 retargeting:\n  "
+            + "\n  ".join(wasm_live_uses[:5])
+        )
+
+    # Pass 2: deterministic Hot-IRAM / Cold-Flash classification + hot-callee propagation
+    fn_records: dict[str, dict[str, object]] = {}
+    for kind, payload in items:
+        if kind != "fn":
+            continue
+        header_prefix, header_attrs, fname, body = payload  # type: ignore[misc]
+        body_text = "\n".join(body)
+        force_flash = any(p in fname for p in flash_patterns)
+        force_noinline = any(p in fname for p in noinline_patterns)
+        explicit_hot = is_explicit_hot(fname, iram_patterns)
+        calls_cold_io = ("@esp_uart_" in body_text) or ("@esp_bench_report" in body_text) or ("@ets_printf" in body_text)
+        cold = is_cold_heuristic(fname, header_attrs) or calls_cold_io
+        has_loop = body_has_loop_backedge(body)
+        has_explicit_inline = ("alwaysinline" in header_attrs) or ("inlinehint" in header_attrs)
+        is_small_leaf = (
+            (((not has_loop) and (len(body) <= 60)) or has_explicit_inline)
+            and (not cold)
+            and (not force_noinline)
+        )
+        callees = set(m.group(1) or m.group(2) for m in CALL_TARGET_RE.finditer(body_text))
+        fn_records[fname] = {
+            "force_flash": force_flash,
+            "force_noinline": force_noinline,
+            "explicit_hot": explicit_hot,
+            "cold": cold,
+            "has_loop": has_loop,
+            "has_explicit_inline": has_explicit_inline,
+            "is_small_leaf": is_small_leaf,
+            "callees": callees,
+            "section": ".flash.text",
+            "add_minsize": False,
+        }
+
+    for fname, rec in fn_records.items():
+        force_flash = bool(rec["force_flash"])
+        explicit_hot = bool(rec["explicit_hot"])
+        cold = bool(rec["cold"])
+        has_loop = bool(rec["has_loop"])
+        is_small_leaf = bool(rec["is_small_leaf"])
+
+        if tiering == "flash":
+            rec["section"] = ".flash.text"
+            rec["add_minsize"] = cold
+        elif tiering == "iram":
+            if force_flash or cold:
+                rec["section"] = ".flash.text"
+                rec["add_minsize"] = True
+            else:
+                rec["section"] = ".iram1.text"
+                rec["add_minsize"] = False
+        else:  # "auto": Automatic Hot-IRAM / Cold-Flash Tiering
+            if force_flash:
+                rec["section"] = ".flash.text"
+                rec["add_minsize"] = False
+            elif explicit_hot:
+                rec["section"] = ".iram1.text"
+                rec["add_minsize"] = False
+            elif cold:
+                rec["section"] = ".flash.text"
+                rec["add_minsize"] = True
+            elif is_user_shard and has_loop:
+                rec["section"] = ".iram1.text"
+                rec["add_minsize"] = False
+            elif is_small_leaf:
+                rec["section"] = ".flash.text"
+                rec["add_minsize"] = False
+            else:
+                rec["section"] = ".flash.text"
+                rec["add_minsize"] = True
+
+    # In auto mode, promote non-cold user callees of Hot-IRAM functions into .iram1.text
+    # (deterministic fixed-point propagation so hot loops never jump to slow XIP Flash!)
+    if tiering == "auto" and is_user_shard:
+        for _ in range(4):
+            promoted = False
+            for fname, rec in fn_records.items():
+                if rec["section"] != ".iram1.text":
+                    continue
+                for callee in rec["callees"]:  # type: ignore[attr-defined]
+                    crec = fn_records.get(callee)
+                    if not crec or crec["section"] == ".iram1.text":
+                        continue
+                    if crec["cold"] or crec["force_flash"] or crec["is_small_leaf"]:
+                        continue
+                    crec["section"] = ".iram1.text"
+                    crec["add_minsize"] = False
+                    crec["promoted_hot"] = True
+                    promoted = True
+            if not promoted:
+                break
+
+    out: list[str] = []
+    for kind, payload in items:
+        if kind == "wasm_decl":
+            continue
+        if kind == "raw":
+            out.append(str(payload))
+            continue
+        header_prefix, header_attrs, fname, body = payload  # type: ignore[misc]
+        rec = fn_records[fname]
+        section = str(rec["section"])
+        add_minsize = bool(rec["add_minsize"])
+        force_noinline = bool(rec["force_noinline"])
+        is_small_leaf = bool(rec["is_small_leaf"])
+        explicit_hot = bool(rec["explicit_hot"])
+        has_loop = bool(rec["has_loop"])
+        has_explicit_inline = bool(rec["has_explicit_inline"])
+        promoted_hot = bool(rec.get("promoted_hot", False))
+
+        if force_all_minsize and not is_small_leaf:
+            add_minsize = True
+
+        # Cross-tier protection: prevent cold .flash.text callers from pulling hot IRAM kernels
+        # back into XIP Flash, while keeping `@inline` helpers freely inlineable into IRAM callers.
+        if section == ".iram1.text" and is_user_shard:
+            if explicit_hot or promoted_hot or (has_loop and not has_explicit_inline):
+                force_noinline = True
+
+        if is_user_shard:
+            if section == ".iram1.text":
+                hot_funcs.append(fname)
+            else:
+                cold_funcs.append(fname)
+
+        new_header = transform_function_header(
+            header_prefix, header_attrs, section, add_minsize, force_noinline=force_noinline
+        )
+        out.append(new_header)
+        out.extend(body)
 
     return "\n".join(out) + "\n", bounds_traps, overflow_traps
 
 
-def extract_entry_symbol_and_data(entry_ll: str) -> tuple[str, str]:
+def extract_entry_symbol_and_data(entry_ll: str, entry: str | None = None) -> tuple[str, str]:
     """
     From Blood's 0004-entry.ll:
-      - Find the mangled Blood entry function (`@blood$...main$...`)
-      - Keep ONLY constant/global definitions (e.g. @.fn_*, @qconst_*, @str_*)
-        and strip the wasm host `main`/`_start` glue.
+      - Locate and validate the exact mangled Blood entry function (`@blood$...<entry>$...`)
+      - Verify its declaration is zero-arg `fastcc` returning `i8` or `void`
+      - Preserve all non-external constant/global definitions while replacing the wasm host
+        `_start`/`main` glue with `@esp_app_main()`.
     """
-    m = re.search(r"call\s+(?:fastcc\s+)?(?:zeroext\s+|noundef\s+)?(?:i8|void)\s+(@blood\$[^\s(]+)\(", entry_ll)
-    if not m:
-        raise RuntimeError("Could not find Blood entry call target in 0004-entry.ll")
-    entry_sym = m.group(1)
+    candidates = re.findall(
+        r"call\s+(?:fastcc\s+)?(?:zeroext\s+|noundef\s+)?(i8|void)\s+(@blood\$[^\s(]+)\(\s*\)",
+        entry_ll,
+    )
+    if not candidates:
+        raise RuntimeError("Could not find zero-argument Blood entry call target in 0004-entry.ll")
 
-    # Check return type of entry_sym
-    ret_i8 = bool(re.search(rf"declare\s+hidden\s+fastcc\s+(?:noundef\s+)?i8\s+{re.escape(entry_sym)}\(", entry_ll))
+    matched: list[tuple[str, str]] = []
+    if entry:
+        entry_re = re.compile(rf"(?:^|[_$.]){re.escape(entry)}\$[0-9a-f]+$")
+        for ret_ty, sym in candidates:
+            if entry_re.search(sym[1:]):
+                matched.append((ret_ty, sym))
+        if not matched:
+            avail = ", ".join(s for _, s in candidates)
+            raise RuntimeError(
+                f"Entry `{entry}` not found in 0004-entry.ll (found calls: {avail})"
+            )
+    else:
+        matched = candidates
+
+    ret_ty, entry_sym = matched[0]
+    decl_re = re.compile(
+        rf"^\s*declare\s+(?:hidden\s+|internal\s+)?fastcc\s+(?:zeroext\s+|noundef\s+)*(i8|void)\s+{re.escape(entry_sym)}\(\s*\)",
+        re.MULTILINE,
+    )
+    dm = decl_re.search(entry_ll)
+    if not dm:
+        raise RuntimeError(
+            f"Unsupported entry declaration for {entry_sym}: expected zero-arg `fastcc` returning `i8` or `void`"
+        )
+    ret_i8 = dm.group(1) == "i8"
 
     kept_lines: list[str] = [RV32_DATALAYOUT, RV32_TRIPLE]
     for line in entry_ll.splitlines():
-        # Keep private/hidden/internal constant definitions (blame IDs, string literals, etc.)
-        if re.match(r"^@(?:\.fn_|\.?str|qconst_|__blood_str)", line) and "=" in line and "external" not in line:
-            kept_lines.append(line)
+        if line.startswith("@") and "=" in line and "external" not in line:
+            kept_lines.append(strip_global_thread_local(line))
 
     if ret_i8:
         kept_lines.append(f"declare hidden fastcc noundef i8 {entry_sym}()")
@@ -844,7 +1033,12 @@ def build_blood_esp32c6(
     flash_patterns: list[str] | None = None,
     noinline_patterns: list[str] | None = None,
     keep_ir: bool = False,
+    experimental_compact32: bool = False,
+    opt_label: str | None = None,
 ) -> BuildStats:
+    if not SAFE_NAME_RE.match(name) or ".." in name:
+        raise ValueError(f"Unsafe artifact --name `{name}`: use only [A-Za-z0-9_.-] without `..`")
+
     t_total_start = time.perf_counter()
     iram_patterns = iram_patterns or []
     flash_patterns = flash_patterns or []
@@ -857,10 +1051,7 @@ def build_blood_esp32c6(
     esptool_bin = find_esptool()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = out_dir / f".work_{name}"
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(parents=True)
+    work_dir = Path(tempfile.mkdtemp(prefix=f".work_{name}_", dir=out_dir))
 
     ir_dir = work_dir / "blood_ir"
 
@@ -915,6 +1106,8 @@ def build_blood_esp32c6(
         "-S",
         f"-I{rt_dir}",
     ]
+    if opt_label:
+        clang_rv32_ir.append(f'-DBENCH_OPT_LABEL="{opt_label}"')
     esp_intr_ll = rv32_ir_dir / "esp_intrinsics.ll"
     blood_rt_ll = rv32_ir_dir / "blood_rt_embedded.ll"
     run_cmd(clang_rv32_ir + [str(rt_dir / "esp_intrinsics.c"), "-o", str(esp_intr_ll)])
@@ -946,7 +1139,7 @@ def build_blood_esp32c6(
             continue
         text = ll_file.read_text()
         if fname.endswith("-entry.ll"):
-            _, wrapper_ll = extract_entry_symbol_and_data(text)
+            _, wrapper_ll = extract_entry_symbol_and_data(text, entry=entry)
             out_ll = rv32_ir_dir / fname
             out_ll.write_text(wrapper_ll)
             link_inputs.append(str(out_ll))
@@ -976,7 +1169,7 @@ def build_blood_esp32c6(
 
     t_retarget = (time.perf_counter() - t1) * 1000.0
 
-    # Stage 3: Full-LTO Merge + Internalize + GlobalDCE + LLVM 23 Optimizer + Compact-32 Narrowing
+    # Stage 3: Full-LTO Merge + Verify + Internalize + GlobalDCE + LLVM 23 Optimizer
     t2 = time.perf_counter()
     linked_bc = work_dir / f"{name}_linked.bc"
     opt_stage1_bc = work_dir / f"{name}_opt1.bc"
@@ -1004,7 +1197,7 @@ def build_blood_esp32c6(
     ])
     # LLVM 23 removed `default<Oz>` in favor of `default<O2>` + `optsize minsize` attrs
     opt_pass_level = "O2" if opt_level in ("Os", "Oz") else opt_level
-    opt_pipeline = f"internalize,globaldce,default<{opt_pass_level}>,globaldce"
+    opt_pipeline = f"verify,internalize,globaldce,default<{opt_pass_level}>,globaldce,verify"
     run_cmd([
         "opt",
         f"-internalize-public-api-list={keep_syms}",
@@ -1014,21 +1207,32 @@ def build_blood_esp32c6(
         str(opt_stage1_bc),
     ])
 
-    # Stage 3B: Compact-32 SSA Loop Induction Narrowing (RFC-004 implementation)
-    # Narrows Blood's 64-bit `for i in 0..slice.len()` induction variables to native RV32 `i32`,
-    # then re-runs LLVM O3/O2 so LoopStrengthReduce turns indexed loops into 1-insn pointer steps!
-    run_cmd(["llvm-dis", str(opt_stage1_bc), "-o", str(opt_stage1_ll)])
-    c32_text, _narrowed_loops = compact32_narrow_module_ir(opt_stage1_ll.read_text())
-    opt_c32_ll.write_text(c32_text)
-    run_cmd([
-        "opt",
-        f"-passes=default<{opt_pass_level}>,globaldce",
-        str(opt_c32_ll),
-        "-o",
-        str(opt_bc),
-    ])
+    if experimental_compact32:
+        # Opt-in experimental SSA i64->i32 loop narrowing (disabled by default; not sound for general IR)
+        run_cmd(["llvm-dis", str(opt_stage1_bc), "-o", str(opt_stage1_ll)])
+        c32_text, _narrowed_loops = compact32_narrow_module_ir(opt_stage1_ll.read_text())
+        opt_c32_ll.write_text(c32_text)
+        run_cmd([
+            "opt",
+            f"-passes=verify,default<{opt_pass_level}>,globaldce,verify",
+            str(opt_c32_ll),
+            "-o",
+            str(opt_bc),
+        ])
+    else:
+        opt_bc = opt_stage1_bc
+
+    # Verify no @llvm.wasm.* intrinsics survived internalize+globaldce into live RV32 code
+    run_cmd(["llvm-dis", str(opt_bc), "-o", str(opt_stage1_ll)])
+    post_dce_ir = opt_stage1_ll.read_text()
+    live_wasm = [l.strip() for l in post_dce_ir.splitlines() if "@llvm.wasm." in l]
+    if live_wasm:
+        raise RuntimeError(
+            "Unsupported @llvm.wasm.* intrinsic(s) survived dead-code elimination into live RV32 code:\n  "
+            + "\n  ".join(live_wasm[:5])
+        )
     if keep_ir:
-        run_cmd(["llvm-dis", str(opt_bc), "-o", str(out_dir / f"{name}_opt.ll")])
+        (out_dir / f"{name}_opt.ll").write_text(post_dce_ir)
     t_lto_opt = (time.perf_counter() - t2) * 1000.0
 
     # Stage 4: RV32IMAC Codegen (llc) + Link (rust-lld) + ESP32-C6 Image (esptool)
@@ -1128,6 +1332,12 @@ def main() -> int:
     ap.add_argument("--flash-fn", action="append", default=[], help="Substring pattern forcing functions into .flash.text")
     ap.add_argument("--noinline-fn", action="append", default=[], help="Substring pattern marking functions noinline")
     ap.add_argument("--keep-ir", action="store_true", help="Keep optimized LLVM IR (.ll) in output directory")
+    ap.add_argument(
+        "--experimental-compact32",
+        action="store_true",
+        help="Opt-in experimental i64->i32 loop narrowing (OFF by default; not sound for general IR)",
+    )
+    ap.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
     ap.add_argument("--json", action="store_true", help="Print JSON build report")
     args = ap.parse_args()
 
@@ -1142,6 +1352,8 @@ def main() -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
+        experimental_compact32=args.experimental_compact32,
+        opt_label=args.opt_label,
     )
 
     if args.json:

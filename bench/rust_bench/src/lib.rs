@@ -166,8 +166,20 @@ pub mod workloads {
     /* ------------------------------------------------------------------------
      * Workload 1: crc32_slice
      * ------------------------------------------------------------------------ */
-    #[inline(never)]
-    pub fn crc32_compute(data: &[u8], table: &[u32], init: u32) -> u32 {
+    #[cfg(not(feature = "opt-safe"))]
+    #[inline(always)]
+    pub fn crc32_compute_body(data: &[u8], table: &[u32], init: u32) -> u32 {
+        let mut crc = init;
+        for &b in data {
+            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+            crc = table[idx] ^ (crc >> 8);
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    #[cfg(feature = "opt-safe")]
+    #[inline(always)]
+    pub fn crc32_compute_body(data: &[u8], table: &[u32; 256], init: u32) -> u32 {
         let mut crc = init;
         for &b in data {
             let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
@@ -179,11 +191,13 @@ pub mod workloads {
     /* ------------------------------------------------------------------------
      * Workload 2: telemetry_parse
      * ------------------------------------------------------------------------ */
+    #[cfg(not(feature = "opt-safe"))]
     #[inline(always)]
     fn rd_u16_le(b: &[u8], o: usize) -> u32 {
         (b[o] as u32) | ((b[o + 1] as u32) << 8)
     }
 
+    #[cfg(not(feature = "opt-safe"))]
     #[inline(always)]
     fn rd_u32_le(b: &[u8], o: usize) -> u32 {
         (b[o] as u32)
@@ -192,8 +206,9 @@ pub mod workloads {
             | ((b[o + 3] as u32) << 24)
     }
 
-    #[inline(never)]
-    pub fn telemetry_parse_frames(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
+    #[cfg(not(feature = "opt-safe"))]
+    #[inline(always)]
+    pub fn telemetry_parse_frames_body(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
         let mut digest = seed;
         let mut last_seq: u32 = 0;
         let mut has_prev = false;
@@ -257,11 +272,73 @@ pub mod workloads {
         digest ^ valid_count.wrapping_mul(0x85EB_CA6B)
     }
 
+    #[cfg(feature = "opt-safe")]
+    #[inline(always)]
+    pub fn telemetry_parse_frames_body(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
+        let mut digest = seed;
+        let mut last_seq: u32 = 0;
+        let mut has_prev = false;
+        let mut valid_count: u32 = 0;
+
+        for c in buf.chunks_exact(32).take(n_frames) {
+            let magic = u16::from_le_bytes([c[0], c[1]]) as u32;
+            let seq = u16::from_le_bytes([c[2], c[3]]) as u32;
+            let temp_mc = i32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let pressure_pa = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            let humidity = u16::from_le_bytes([c[12], c[13]]) as u32;
+            let flags = u16::from_le_bytes([c[14], c[15]]) as u32;
+            let ch0 = u32::from_le_bytes([c[16], c[17], c[18], c[19]]);
+            let ch1 = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
+            let ch2 = u32::from_le_bytes([c[24], c[25], c[26], c[27]]);
+            let ch3 = u32::from_le_bytes([c[28], c[29], c[30], c[31]]);
+
+            if magic != 0xB10D {
+                continue;
+            }
+            if has_prev && seq <= last_seq {
+                continue;
+            }
+            if temp_mc < -40_000 || temp_mc > 125_000 {
+                continue;
+            }
+            if pressure_pa < 80_000 || pressure_pa > 120_000 {
+                continue;
+            }
+            if humidity > 10_000 {
+                continue;
+            }
+
+            last_seq = seq;
+            has_prev = true;
+            valid_count = valid_count.wrapping_add(1);
+
+            let t_u = (temp_mc + 40_000) as u32;
+            let sensor_mix = ch0
+                .wrapping_mul(3)
+                .wrapping_add(ch1.wrapping_mul(5))
+                .wrapping_add(ch2.wrapping_mul(7))
+                .wrapping_add(ch3.wrapping_mul(11));
+            let frame_val = t_u
+                .wrapping_mul(17)
+                .wrapping_add(pressure_pa)
+                .wrapping_add(humidity.wrapping_mul(31))
+                .wrapping_add(flags.wrapping_mul(257))
+                .wrapping_add(seq.wrapping_mul(13))
+                ^ sensor_mix;
+            digest = digest
+                .rotate_left(5)
+                .wrapping_add(frame_val ^ 0x9E37_79B9);
+        }
+
+        digest ^ valid_count.wrapping_mul(0x85EB_CA6B)
+    }
+
     /* ------------------------------------------------------------------------
      * Workload 3: dsp_fir_q15
      * ------------------------------------------------------------------------ */
-    #[inline(never)]
-    pub fn dsp_fir_q15_kernel(out: &mut [i32], inp: &[i32], coeff: &[i32]) {
+    #[cfg(not(feature = "opt-safe"))]
+    #[inline(always)]
+    pub fn dsp_fir_q15_kernel_body(out: &mut [i32], inp: &[i32], coeff: &[i32]) {
         let n = out.len();
         for i in 0..n {
             let mut acc: i32 = 0;
@@ -269,6 +346,18 @@ pub mod workloads {
                 acc = acc.wrapping_add(inp[i + k].wrapping_mul(coeff[k]));
             }
             out[i] = acc >> 15;
+        }
+    }
+
+    #[cfg(feature = "opt-safe")]
+    #[inline(always)]
+    pub fn dsp_fir_q15_kernel_body(out: &mut [i32], inp: &[i32], coeff: &[i32; 16]) {
+        for (o, win) in out.iter_mut().zip(inp.windows(16)) {
+            let mut acc: i32 = 0;
+            for (&s, &c) in win.iter().zip(coeff.iter()) {
+                acc = acc.wrapping_add(s.wrapping_mul(c));
+            }
+            *o = acc >> 15;
         }
     }
 
@@ -283,8 +372,8 @@ pub mod workloads {
     /* ------------------------------------------------------------------------
      * Workload 5: cold_flash_state_machine (4 distinct non-inlined stage kernels)
      * ------------------------------------------------------------------------ */
-    #[inline(never)]
-    pub fn sm_stage1_classify(state: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+    #[inline(always)]
+    pub fn sm_stage1_classify_body(state: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
         let op = (w0 >> 4) & 0xF;
         let s = state ^ w0;
         match op {
@@ -450,8 +539,8 @@ pub mod workloads {
         }
     }
 
-    #[inline(never)]
-    pub fn sm_stage2_cipher(t1: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+    #[inline(always)]
+    pub fn sm_stage2_cipher_body(t1: u32, w1: u32, w2: u32, w3: u32) -> u32 {
         let mut a = t1 ^ 0x6170_7865;
         let mut b = w1 ^ 0x3320_646E;
         let mut c = w2 ^ 0x7962_2D32;
@@ -555,8 +644,8 @@ pub mod workloads {
         a.wrapping_add(b) ^ c.wrapping_sub(d) ^ (a ^ c).rotate_left(11)
     }
 
-    #[inline(never)]
-    pub fn sm_stage3_ecc_route(t2: u32, w0: u32, w2: u32, w3: u32) -> u32 {
+    #[inline(always)]
+    pub fn sm_stage3_ecc_route_body(t2: u32, w0: u32, w2: u32, w3: u32) -> u32 {
         let p0 = (t2 ^ (t2 >> 16)) & 0xFFFF;
         let p1 = (p0 ^ (p0 >> 8)) & 0xFF;
         let syn = (p1 ^ (p1 >> 4)) & 0xF;
@@ -661,8 +750,8 @@ pub mod workloads {
         }
     }
 
-    #[inline(never)]
-    pub fn sm_stage4_compress_mac(t3: u32, state: u32, w0: u32, w1: u32) -> u32 {
+    #[inline(always)]
+    pub fn sm_stage4_compress_mac_body(t3: u32, state: u32, w0: u32, w1: u32) -> u32 {
         let mode = ((t3 >> 12) ^ (state >> 20)) & 0xF;
         let mut v0 = t3 ^ 0x736F_6D65;
         let mut v1 = state ^ 0x646F_7261;
@@ -751,8 +840,9 @@ pub mod workloads {
         }
     }
 
-    #[inline(never)]
-    pub fn run_sm_pass(pkts: &[u32], state: u32) -> u32 {
+    #[cfg(not(feature = "opt-safe"))]
+    #[inline(always)]
+    pub fn run_sm_pass_body(pkts: &[u32], state: u32) -> u32 {
         let mut s = state;
         for p in 0..128 {
             let base = p * 4;
@@ -760,10 +850,27 @@ pub mod workloads {
             let w1 = pkts[base + 1];
             let w2 = pkts[base + 2];
             let w3 = pkts[base + 3];
-            let t1 = sm_stage1_classify(s, w0, w1, w2, w3);
-            let t2 = sm_stage2_cipher(t1, w1, w2, w3);
-            let t3 = sm_stage3_ecc_route(t2, w0, w2, w3);
-            s = sm_stage4_compress_mac(t3, s, w0, w1);
+            let t1 = super::kernels::sm_stage1_classify(s, w0, w1, w2, w3);
+            let t2 = super::kernels::sm_stage2_cipher(t1, w1, w2, w3);
+            let t3 = super::kernels::sm_stage3_ecc_route(t2, w0, w2, w3);
+            s = super::kernels::sm_stage4_compress_mac(t3, s, w0, w1);
+        }
+        s
+    }
+
+    #[cfg(feature = "opt-safe")]
+    #[inline(always)]
+    pub fn run_sm_pass_body(pkts: &[u32], state: u32) -> u32 {
+        let mut s = state;
+        for chunk in pkts.chunks_exact(4).take(128) {
+            let w0 = chunk[0];
+            let w1 = chunk[1];
+            let w2 = chunk[2];
+            let w3 = chunk[3];
+            let t1 = super::kernels::sm_stage1_classify(s, w0, w1, w2, w3);
+            let t2 = super::kernels::sm_stage2_cipher(t1, w1, w2, w3);
+            let t3 = super::kernels::sm_stage3_ecc_route(t2, w0, w2, w3);
+            s = super::kernels::sm_stage4_compress_mac(t3, s, w0, w1);
         }
         s
     }
@@ -771,8 +878,8 @@ pub mod workloads {
     /* ------------------------------------------------------------------------
      * Workload 6: fnv1a_4k
      * ------------------------------------------------------------------------ */
-    #[inline(never)]
-    pub fn fnv1a_compute(data: &[u8], init: u32) -> u32 {
+    #[inline(always)]
+    pub fn fnv1a_compute_body(data: &[u8], init: u32) -> u32 {
         let mut h = init;
         for &b in data {
             h = (h ^ (b as u32)).wrapping_mul(0x0100_0193);
@@ -782,9 +889,88 @@ pub mod workloads {
 }
 
 /* ============================================================================
+ * Non-Inlined Kernel Entry Points (optional .iram1.text placement)
+ * Every compute body remains inside `#[forbid(unsafe_code)] pub mod workloads`.
+ * ============================================================================ */
+pub mod kernels {
+    use super::workloads;
+
+    #[cfg(not(feature = "opt-safe"))]
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn crc32_compute(data: &[u8], table: &[u32], init: u32) -> u32 {
+        workloads::crc32_compute_body(data, table, init)
+    }
+
+    #[cfg(feature = "opt-safe")]
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn crc32_compute(data: &[u8], table: &[u32; 256], init: u32) -> u32 {
+        workloads::crc32_compute_body(data, table, init)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn telemetry_parse_frames(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
+        workloads::telemetry_parse_frames_body(buf, n_frames, seed)
+    }
+
+    #[cfg(not(feature = "opt-safe"))]
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn dsp_fir_q15_kernel(out: &mut [i32], inp: &[i32], coeff: &[i32]) {
+        workloads::dsp_fir_q15_kernel_body(out, inp, coeff)
+    }
+
+    #[cfg(feature = "opt-safe")]
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn dsp_fir_q15_kernel(out: &mut [i32], inp: &[i32], coeff: &[i32; 16]) {
+        workloads::dsp_fir_q15_kernel_body(out, inp, coeff)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn sm_stage1_classify(state: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+        workloads::sm_stage1_classify_body(state, w0, w1, w2, w3)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn sm_stage2_cipher(t1: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+        workloads::sm_stage2_cipher_body(t1, w1, w2, w3)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn sm_stage3_ecc_route(t2: u32, w0: u32, w2: u32, w3: u32) -> u32 {
+        workloads::sm_stage3_ecc_route_body(t2, w0, w2, w3)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn sm_stage4_compress_mac(t3: u32, state: u32, w0: u32, w1: u32) -> u32 {
+        workloads::sm_stage4_compress_mac_body(t3, state, w0, w1)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn run_sm_pass(pkts: &[u32], state: u32) -> u32 {
+        workloads::run_sm_pass_body(pkts, state)
+    }
+
+    #[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
+    #[inline(never)]
+    pub fn fnv1a_compute(data: &[u8], init: u32) -> u32 {
+        workloads::fnv1a_compute_body(data, init)
+    }
+}
+
+/* ============================================================================
  * Workload 4: mmio_gpio_burst (direct `core::ptr::write_volatile`)
  * ============================================================================ */
 #[cfg(not(test))]
+#[cfg_attr(feature = "iram-hot", link_section = ".iram1.text")]
 #[inline(never)]
 fn mmio_gpio_burst_kernel(pairs: u32) -> u32 {
     const W1TS: *mut u32 = 0x6009_1008 as *mut u32;
@@ -825,7 +1011,11 @@ pub extern "C" fn esp_app_main() -> i32 {
     unsafe {
         #[cfg(feature = "opt-oz")]
         esp_uart_puts(b"=== BENCH_START lang=rust opt=Oz ===\n\0".as_ptr());
-        #[cfg(not(feature = "opt-oz"))]
+        #[cfg(all(feature = "opt-safe", feature = "iram-hot", not(feature = "opt-oz")))]
+        esp_uart_puts(b"=== BENCH_START lang=rust opt=O3_opt_iram ===\n\0".as_ptr());
+        #[cfg(all(feature = "opt-safe", not(feature = "iram-hot"), not(feature = "opt-oz")))]
+        esp_uart_puts(b"=== BENCH_START lang=rust opt=O3_opt ===\n\0".as_ptr());
+        #[cfg(all(not(feature = "opt-safe"), not(feature = "opt-oz")))]
         esp_uart_puts(b"=== BENCH_START lang=rust opt=O3 ===\n\0".as_ptr());
 
         esp_uart_puts(b"CPU_MHZ=\0".as_ptr());
@@ -845,14 +1035,17 @@ pub extern "C" fn esp_app_main() -> i32 {
         workloads::init_buf_4k(buf_4k);
         workloads::init_crc32_table(crc_table);
         let data_slice: &[u8] = black_box(&buf_4k[..]);
-        let table_slice: &[u32] = black_box(&crc_table[..]);
+        #[cfg(not(feature = "opt-safe"))]
+        let table_arg: &[u32] = black_box(&crc_table[..]);
+        #[cfg(feature = "opt-safe")]
+        let table_arg: &[u32; 256] = black_box(&*crc_table);
         let mut state = black_box(0xFFFF_FFFFu32);
         let mut checksum = 0u32;
         compiler_fence(Ordering::SeqCst);
         let t0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
         for _ in 0..10 {
-            let c = workloads::crc32_compute(data_slice, table_slice, state);
+            let c = kernels::crc32_compute(data_slice, table_arg, state);
             checksum ^= c;
             state = c ^ 0xFFFF_FFFF;
         }
@@ -874,7 +1067,7 @@ pub extern "C" fn esp_app_main() -> i32 {
         let t0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
         for iter in 0..20u32 {
-            acc = workloads::telemetry_parse_frames(tslice, n_frames, acc ^ iter);
+            acc = kernels::telemetry_parse_frames(tslice, n_frames, acc ^ iter);
         }
         compiler_fence(Ordering::SeqCst);
         let t1 = esp_read_cycles();
@@ -887,7 +1080,10 @@ pub extern "C" fn esp_app_main() -> i32 {
 
         // 3. dsp_fir_q15
         workloads::init_fir_bufs(fir_a, fir_b, fir_coeff);
+        #[cfg(not(feature = "opt-safe"))]
         let coeff: &[i32] = black_box(&fir_coeff[..]);
+        #[cfg(feature = "opt-safe")]
+        let coeff: &[i32; 16] = black_box(&*fir_coeff);
         let n_out: usize = black_box(512usize);
         black_box(fir_a.as_mut_ptr());
         black_box(fir_b.as_mut_ptr());
@@ -896,9 +1092,9 @@ pub extern "C" fn esp_app_main() -> i32 {
         compiler_fence(Ordering::SeqCst);
         for iter in 0..10 {
             if (iter & 1) == 0 {
-                workloads::dsp_fir_q15_kernel(&mut fir_b[..n_out], &fir_a[..], coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_b[..n_out], &fir_a[..], coeff);
             } else {
-                workloads::dsp_fir_q15_kernel(&mut fir_a[..n_out], &fir_b[..], coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_a[..n_out], &fir_b[..], coeff);
             }
         }
         compiler_fence(Ordering::SeqCst);
@@ -934,7 +1130,7 @@ pub extern "C" fn esp_app_main() -> i32 {
         compiler_fence(Ordering::SeqCst);
         let tc0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
-        let cold_res = workloads::run_sm_pass(pkts_slice, seed_cold);
+        let cold_res = kernels::run_sm_pass(pkts_slice, seed_cold);
         compiler_fence(Ordering::SeqCst);
         let tc1 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
@@ -944,7 +1140,7 @@ pub extern "C" fn esp_app_main() -> i32 {
         let tw0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
         for _ in 0..10 {
-            warm_res = workloads::run_sm_pass(pkts_slice, warm_res);
+            warm_res = kernels::run_sm_pass(pkts_slice, warm_res);
         }
         compiler_fence(Ordering::SeqCst);
         let tw1 = esp_read_cycles();
@@ -969,7 +1165,7 @@ pub extern "C" fn esp_app_main() -> i32 {
         let t0 = esp_read_cycles();
         compiler_fence(Ordering::SeqCst);
         for iter in 0..20u32 {
-            h = workloads::fnv1a_compute(fdata, h ^ iter);
+            h = kernels::fnv1a_compute(fdata, h ^ iter);
         }
         compiler_fence(Ordering::SeqCst);
         let t1 = esp_read_cycles();
@@ -988,7 +1184,7 @@ pub extern "C" fn esp_app_main() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::workloads;
+    use super::{kernels, workloads};
 
     #[test]
     fn verify_all_reference_checksums() {
@@ -1000,7 +1196,7 @@ mod tests {
         let mut state = 0xFFFF_FFFFu32;
         let mut c1 = 0u32;
         for _ in 0..10 {
-            let c = workloads::crc32_compute(&buf_4k, &table, state);
+            let c = kernels::crc32_compute(&buf_4k, &table, state);
             c1 ^= c;
             state = c ^ 0xFFFF_FFFF;
         }
@@ -1011,7 +1207,7 @@ mod tests {
         workloads::init_telemetry_buf(&mut telem);
         let mut c2 = 0x1234_5678u32;
         for iter in 0..20u32 {
-            c2 = workloads::telemetry_parse_frames(&telem, 64, c2 ^ iter);
+            c2 = kernels::telemetry_parse_frames(&telem, 64, c2 ^ iter);
         }
         assert_eq!(c2, 0x5655_da5d, "telemetry_parse mismatch");
 
@@ -1022,9 +1218,9 @@ mod tests {
         workloads::init_fir_bufs(&mut fir_a, &mut fir_b, &mut fir_coeff);
         for iter in 0..10 {
             if (iter & 1) == 0 {
-                workloads::dsp_fir_q15_kernel(&mut fir_b[..512], &fir_a, &fir_coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_b[..512], &fir_a, &fir_coeff);
             } else {
-                workloads::dsp_fir_q15_kernel(&mut fir_a[..512], &fir_b, &fir_coeff);
+                kernels::dsp_fir_q15_kernel(&mut fir_a[..512], &fir_b, &fir_coeff);
             }
         }
         let c3 = workloads::hash_fir_output(&fir_a[..512]);
@@ -1037,18 +1233,18 @@ mod tests {
         // 5. cold_flash_state_machine
         let mut pkts = [0u32; 128 * 4];
         workloads::init_sm_packets(&mut pkts);
-        let c5_cold = workloads::run_sm_pass(&pkts, 0x2026_C601);
+        let c5_cold = kernels::run_sm_pass(&pkts, 0x2026_C601);
         assert_eq!(c5_cold, 0x44fd_f96a, "cold_flash_state_machine_cold mismatch");
         let mut c5_warm = 0x2026_C601u32;
         for _ in 0..10 {
-            c5_warm = workloads::run_sm_pass(&pkts, c5_warm);
+            c5_warm = kernels::run_sm_pass(&pkts, c5_warm);
         }
         assert_eq!(c5_warm, 0x3f3c_345e, "cold_flash_state_machine_warm mismatch");
 
         // 6. fnv1a_4k
         let mut c6 = 0x811C_9DC5u32;
         for iter in 0..20u32 {
-            c6 = workloads::fnv1a_compute(&buf_4k, c6 ^ iter);
+            c6 = kernels::fnv1a_compute(&buf_4k, c6 ^ iter);
         }
         assert_eq!(c6, 0x0bd3_5dc5, "fnv1a_4k mismatch");
     }

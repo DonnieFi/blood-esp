@@ -28,7 +28,7 @@ PROVIDE(uart_tx_flush                  = 0x40000074);
 PROVIDE(rtc_get_reset_reason           = 0x40000018);
 PROVIDE(Cache_Invalidate_ICache_Items  = 0x40000640);
 PROVIDE(Cache_Invalidate_Addr          = 0x40000648);
-PROVIDE(Cache_Invalidate_All           = 0x40000658);
+PROVIDE(Cache_Invalidate_ICache_All    = 0x4000064c);
 
 SECTIONS
 {
@@ -107,17 +107,24 @@ SECTIONS
         _bss_end = ABSOLUTE(.);
     } > sram_seg
 
-    /* 7. Static Blood Embedded Bump Arena (16 KB, zero-fragmentation, NOLOAD) */
+    /* 7. Separate persistent heap (8 KB) and scoped bump arena (8 KB), NOLOAD */
+    .dram0.heap (NOLOAD) : ALIGN(16)
+    {
+        _blood_heap_start = ABSOLUTE(.);
+        . += 8192;
+        _blood_heap_end = ABSOLUTE(.);
+    } > sram_seg
+
     .dram0.arena (NOLOAD) : ALIGN(16)
     {
         _blood_arena_start = ABSOLUTE(.);
-        . += 16384;
+        . += 8192;
         _blood_arena_end = ABSOLUTE(.);
     } > sram_seg
 
     /* Top of stack at end of usable HP SRAM (16-byte aligned) */
     _stack_top = ORIGIN(sram_seg) + LENGTH(sram_seg);
-    ASSERT(_blood_arena_end + 8192 <= _stack_top, "SRAM overflow: leave at least 8KB for stack")
+    ASSERT(_blood_arena_end + 65536 <= _stack_top, "SRAM overflow: leave at least 64KB for stack")
 
     /DISCARD/ :
     {

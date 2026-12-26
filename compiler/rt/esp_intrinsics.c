@@ -12,7 +12,7 @@ extern int  ets_printf(const char *fmt, ...);
 extern void ets_delay_us(uint32_t us);
 extern void ets_update_cpu_frequency(uint32_t ticks_per_us);
 extern int  uart_tx_one_char(uint8_t c);
-extern int  uart_tx_flush(uint8_t uart_no);
+extern void uart_tx_flush(uint8_t uart_no);
 extern void Cache_Invalidate_ICache_Items(uint32_t addr, uint32_t items);
 
 /* Register addresses from ESP32-C6 reg_base.h */
@@ -39,71 +39,71 @@ extern void Cache_Invalidate_ICache_Items(uint32_t addr, uint32_t items);
  * Hot LTO-Inlinable Hardware Primitives
  * ============================================================================ */
 
-ESP_IRAM_ATTR uint32_t esp_mmio_read32(uint32_t addr) {
+ESP_IRAM_FN(esp_mmio_read32) uint32_t esp_mmio_read32(uint32_t addr) {
     return *(volatile uint32_t *)(uintptr_t)addr;
 }
 
-ESP_IRAM_ATTR void esp_mmio_write32(uint32_t addr, uint32_t val) {
+ESP_IRAM_FN(esp_mmio_write32) void esp_mmio_write32(uint32_t addr, uint32_t val) {
     *(volatile uint32_t *)(uintptr_t)addr = val;
 }
 
-ESP_IRAM_ATTR uint16_t esp_mmio_read16(uint32_t addr) {
+ESP_IRAM_FN(esp_mmio_read16) uint16_t esp_mmio_read16(uint32_t addr) {
     return *(volatile uint16_t *)(uintptr_t)addr;
 }
 
-ESP_IRAM_ATTR void esp_mmio_write16(uint32_t addr, uint16_t val) {
+ESP_IRAM_FN(esp_mmio_write16) void esp_mmio_write16(uint32_t addr, uint16_t val) {
     *(volatile uint16_t *)(uintptr_t)addr = val;
 }
 
-ESP_IRAM_ATTR uint8_t esp_mmio_read8(uint32_t addr) {
+ESP_IRAM_FN(esp_mmio_read8) uint8_t esp_mmio_read8(uint32_t addr) {
     return *(volatile uint8_t *)(uintptr_t)addr;
 }
 
-ESP_IRAM_ATTR void esp_mmio_write8(uint32_t addr, uint8_t val) {
+ESP_IRAM_FN(esp_mmio_write8) void esp_mmio_write8(uint32_t addr, uint8_t val) {
     *(volatile uint8_t *)(uintptr_t)addr = val;
 }
 
 /* ESP32-C6 HP Core Cycle Counter (CSR_PCCR_MACHINE = 0x7e2) */
-ESP_IRAM_ATTR uint32_t esp_read_cycles(void) {
+ESP_IRAM_FN(esp_read_cycles) uint32_t esp_read_cycles(void) {
     uint32_t c;
     __asm__ volatile ("csrr %0, 0x7e2" : "=r"(c));
     return c;
 }
 
-ESP_IRAM_ATTR void esp_reset_cycles(void) {
+ESP_IRAM_FN(esp_reset_cycles) void esp_reset_cycles(void) {
     __asm__ volatile ("csrw 0x7e2, zero" ::: "memory");
 }
 
-ESP_IRAM_ATTR void esp_fence(void) {
+ESP_IRAM_FN(esp_fence) void esp_fence(void) {
     __asm__ volatile ("fence iorw, iorw" ::: "memory");
 }
 
-ESP_IRAM_ATTR void esp_fence_i(void) {
+ESP_IRAM_FN(esp_fence_i) void esp_fence_i(void) {
     __asm__ volatile ("fence.i" ::: "memory");
 }
 
-ESP_IRAM_ATTR void esp_wfi(void) {
+ESP_IRAM_FN(esp_wfi) void esp_wfi(void) {
     __asm__ volatile ("wfi" ::: "memory");
 }
 
 /* Symmetric zero-instruction compiler optimization barriers (matching C++/Rust black_box) */
-ESP_IRAM_ATTR uint32_t esp_black_box_u32(uint32_t v) {
+ESP_IRAM_FN(esp_black_box_u32) uint32_t esp_black_box_u32(uint32_t v) {
     __asm__ volatile ("" : "+r"(v) :: "memory");
     return v;
 }
 
-ESP_IRAM_ATTR uint64_t esp_black_box_u64(uint64_t v) {
+ESP_IRAM_FN(esp_black_box_u64) uint64_t esp_black_box_u64(uint64_t v) {
     uint32_t lo = (uint32_t)v;
     uint32_t hi = (uint32_t)(v >> 32);
     __asm__ volatile ("" : "+r"(lo), "+r"(hi) :: "memory");
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-ESP_IRAM_ATTR void esp_compiler_barrier(void) {
+ESP_IRAM_FN(esp_compiler_barrier) void esp_compiler_barrier(void) {
     __asm__ volatile ("" ::: "memory");
 }
 
-ESP_IRAM_ATTR uint64_t esp_systimer_ticks(void) {
+ESP_IRAM_FN(esp_systimer_ticks) uint64_t esp_systimer_ticks(void) {
     /* Trigger Unit0 value snapshot (bit 30 = UPDATE), wait for VALID (bit 29) */
     *(volatile uint32_t *)(uintptr_t)SYSTIMER_UNIT0_OP_REG = (1u << 30);
     while ((*(volatile uint32_t *)(uintptr_t)SYSTIMER_UNIT0_OP_REG & (1u << 29)) == 0u) {
@@ -113,18 +113,18 @@ ESP_IRAM_ATTR uint64_t esp_systimer_ticks(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-ESP_IRAM_ATTR uint32_t esp_systimer_ticks_lo(void) {
+ESP_IRAM_FN(esp_systimer_ticks_lo) uint32_t esp_systimer_ticks_lo(void) {
     return (uint32_t)esp_systimer_ticks();
 }
 
-ESP_IRAM_ATTR void esp_icache_invalidate(void) {
+ESP_IRAM_FN(esp_icache_invalidate) void esp_icache_invalidate(void) {
     /* ESP32-C6 L1 shared cache is 32 KB with 32-byte lines (1024 lines).
      * Invalidate full Flash XIP window covering our benchmark code. */
     Cache_Invalidate_ICache_Items(0x42000000u, 0x40000u);
     __asm__ volatile ("fence.i" ::: "memory");
 }
 
-ESP_IRAM_ATTR void esp_delay_us(uint32_t us) {
+ESP_IRAM_FN(esp_delay_us) void esp_delay_us(uint32_t us) {
     ets_delay_us(us);
 }
 
@@ -132,7 +132,7 @@ ESP_IRAM_ATTR void esp_delay_us(uint32_t us) {
  * Early Hardware Init (Cold Boot Path)
  * ============================================================================ */
 
-ESP_IRAM_ATTR uint32_t esp_cpu_freq_mhz(void) {
+ESP_IRAM_FN(esp_cpu_freq_mhz) uint32_t esp_cpu_freq_mhz(void) {
     uint32_t sysclk = *(volatile uint32_t *)(uintptr_t)PCR_SYSCLK_CONF_REG;
     uint32_t sel = (sysclk >> 16) & 3u;
     uint32_t cpuf = *(volatile uint32_t *)(uintptr_t)PCR_CPU_FREQ_CONF_REG;
@@ -147,7 +147,7 @@ ESP_IRAM_ATTR uint32_t esp_cpu_freq_mhz(void) {
     return 40u / (ls_div + 1u);
 }
 
-ESP_IRAM_ATTR void esp_early_hw_init(void) {
+ESP_IRAM_FN(esp_early_hw_init) void esp_early_hw_init(void) {
     /* 1. Disable TIMG0 MWDT */
     *(volatile uint32_t *)(uintptr_t)TIMG0_WDTWPROTECT_REG = WDT_WKEY_VALUE;
     *(volatile uint32_t *)(uintptr_t)TIMG0_WDTCONFIG0_REG = 0u;
@@ -239,12 +239,20 @@ ESP_FLASH_ATTR void esp_uart_print_u32(uint32_t val) {
 }
 
 ESP_FLASH_ATTR void esp_uart_print_hex32(uint32_t val) {
-    static const char HEX[16] = "0123456789abcdef";
+    static const char HEX[17] = "0123456789abcdef";
     uart_tx_one_char('0');
     uart_tx_one_char('x');
     for (int shift = 28; shift >= 0; shift -= 4) {
         uart_tx_one_char((uint8_t)HEX[(val >> shift) & 0xFu]);
     }
+}
+
+#ifndef BENCH_OPT_LABEL
+#define BENCH_OPT_LABEL "auto"
+#endif
+
+ESP_FLASH_ATTR void esp_bench_print_opt_label(void) {
+    esp_uart_puts(BENCH_OPT_LABEL);
 }
 
 ESP_FLASH_ATTR void esp_bench_report(const char *name, uint32_t cycles, uint32_t checksum) {
@@ -258,7 +266,7 @@ ESP_FLASH_ATTR void esp_bench_report(const char *name, uint32_t cycles, uint32_t
     esp_uart_flush();
 }
 
-ESP_FLASH_ATTR void esp_on_cpu_trap(uint32_t mcause, uint32_t mepc, uint32_t mtval) {
+ESP_IRAM_FN(esp_on_cpu_trap) void esp_on_cpu_trap(uint32_t mcause, uint32_t mepc, uint32_t mtval) {
     ets_printf("\n[ESP32-C6 CPU TRAP] mcause=0x%08x mepc=0x%08x mtval=0x%08x\n",
                mcause, mepc, mtval);
     uart_tx_flush(0);

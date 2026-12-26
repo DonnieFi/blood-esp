@@ -11,7 +11,9 @@
 #include "esp_rt.h"
 
 extern int  ets_printf(const char *fmt, ...);
-extern int  uart_tx_flush(uint8_t uart_no);
+extern void uart_tx_flush(uint8_t uart_no);
+extern uint8_t _blood_heap_start[];
+extern uint8_t _blood_heap_end[];
 extern uint8_t _blood_arena_start[];
 extern uint8_t _blood_arena_end[];
 
@@ -54,10 +56,10 @@ const esp_app_desc_t blood_esp_app_desc = {
  * Minimal Blood Static Runtime Globals (DCE'd if unreferenced by Blood IR!)
  * ============================================================================ */
 
-__attribute__((aligned(8))) uint8_t __blood_buf_empty[8] = {0};
-void    *__blood_arena_base = (void *)0;
+__attribute__((aligned(64))) uint8_t __blood_buf_empty[8] = {0};
+void    *__blood_arena_base = (void *)_blood_arena_start;
 uint64_t __blood_arena_wm = 0;
-const uint64_t __blood_arena_cap = 16384;
+const uint64_t __blood_arena_cap = 8192;
 int64_t  __blood_heap_allocs = 0;
 int64_t  __blood_heap_bytes = 0;
 int64_t  __blood_heap_deadline = -1;
@@ -70,37 +72,89 @@ int32_t  __blood_argc = 0;
 void    *__blood_argv = (void *)0;
 void    *__blood_environ = (void *)0;
 
-static uint32_t g_arena_cursor = 0;
+/* Separate persistent heap cursor (never rewound by scoped arena restoration!) */
+static uint32_t g_heap_cursor = 0;
 
-ESP_IRAM_ATTR void *blood_alloc(uint32_t size, uint32_t align) {
-    uint32_t a = (align < 4u) ? 4u : align;
-    uint32_t base = (uint32_t)(uintptr_t)_blood_arena_start;
-    uint32_t limit = (uint32_t)(uintptr_t)_blood_arena_end;
-    uint32_t cur = (base + g_arena_cursor + (a - 1u)) & ~(a - 1u);
-    uint32_t next = cur + size;
-    if (next > limit || next < cur) {
-        return (void *)0;
-    }
-    g_arena_cursor = next - base;
-    __blood_heap_allocs += 1;
-    __blood_heap_bytes += (int64_t)size;
-    return (void *)(uintptr_t)cur;
+/* 8-byte header stored immediately before every returned heap pointer */
+#define BLOOD_ALLOC_MAGIC 0xB100D001u
+typedef struct {
+    uint32_t size;
+    uint32_t magic;
+} blood_alloc_hdr_t;
+
+_Static_assert(sizeof(blood_alloc_hdr_t) == 8, "blood_alloc_hdr_t must be 8 bytes");
+
+__attribute__((cold, noreturn, noinline, section(".flash.text")))
+static void blood_halt_trap(uint32_t code, uint32_t fn_id, uint32_t expr_id);
+
+static inline int is_pow2_u32(uint32_t x) {
+    return (x != 0u) && ((x & (x - 1u)) == 0u);
 }
 
-ESP_IRAM_ATTR void blood_free(void *p, uint32_t size) {
+ESP_IRAM_FN(blood_alloc) void *blood_alloc(uint32_t size, uint32_t align) {
+    uint32_t a = (align == 0u) ? 8u : align;
+    if (!is_pow2_u32(a) || a > 4096u) {
+        return (void *)0;
+    }
+    if (a < 8u) {
+        a = 8u;
+    }
+    /* Normalize zero-size allocations so distinct requests never alias */
+    uint32_t req = (size == 0u) ? 1u : size;
+
+    if (__blood_heap_deadline >= 0 && __blood_heap_allocs >= __blood_heap_deadline) {
+        blood_halt_trap(11u, req, 0u);
+    }
+
+    uint32_t base = (uint32_t)(uintptr_t)_blood_heap_start;
+    uint32_t limit = (uint32_t)(uintptr_t)_blood_heap_end;
+    uint32_t cap = (limit >= base) ? (limit - base) : 0u;
+    if (g_heap_cursor > cap) {
+        return (void *)0;
+    }
+
+    /* Reserve room for 8-byte size header before aligned payload pointer */
+    uint32_t raw_start = base + g_heap_cursor;
+    if (raw_start < base || raw_start > limit - sizeof(blood_alloc_hdr_t)) {
+        return (void *)0;
+    }
+    uint32_t min_payload = raw_start + (uint32_t)sizeof(blood_alloc_hdr_t);
+    uint32_t mask = a - 1u;
+    if (min_payload > UINT32_MAX - mask) {
+        return (void *)0;
+    }
+    uint32_t payload = (min_payload + mask) & ~mask;
+    if (payload < min_payload || payload > limit || req > (limit - payload)) {
+        return (void *)0;
+    }
+
+    blood_alloc_hdr_t *hdr = (blood_alloc_hdr_t *)(uintptr_t)(payload - (uint32_t)sizeof(blood_alloc_hdr_t));
+    hdr->size = size;
+    hdr->magic = BLOOD_ALLOC_MAGIC;
+
+    g_heap_cursor = (payload + req) - base;
+    __blood_heap_allocs += 1;
+    __blood_heap_bytes += (int64_t)size;
+    return (void *)(uintptr_t)payload;
+}
+
+ESP_IRAM_FN(blood_free) void blood_free(void *p, uint32_t size) {
     (void)p;
     (void)size;
 }
 
-ESP_IRAM_ATTR void *malloc(size_t size) {
+ESP_IRAM_FN(malloc) void *malloc(size_t size) {
+    if (size > (size_t)UINT32_MAX) {
+        return (void *)0;
+    }
     return blood_alloc((uint32_t)size, 8u);
 }
 
-ESP_IRAM_ATTR void free(void *p) {
+ESP_IRAM_FN(free) void free(void *p) {
     (void)p;
 }
 
-ESP_IRAM_ATTR void *calloc(size_t count, size_t size) {
+ESP_IRAM_FN(calloc) void *calloc(size_t count, size_t size) {
     if (count != 0u && size > (size_t)UINT32_MAX / count) {
         return (void *)0;
     }
@@ -113,53 +167,115 @@ ESP_IRAM_ATTR void *calloc(size_t count, size_t size) {
     return p;
 }
 
-ESP_IRAM_ATTR void *realloc(void *p, size_t size) {
-    void *np = blood_alloc((uint32_t)size, 8u);
-    if (np && p) {
-        uint8_t *d = (uint8_t *)np;
-        const uint8_t *s = (const uint8_t *)p;
-        for (uint32_t i = 0; i < (uint32_t)size; ++i) d[i] = s[i];
+ESP_IRAM_FN(realloc) void *realloc(void *p, size_t size) {
+    if (size > (size_t)UINT32_MAX) {
+        return (void *)0;
     }
+    if (!p) {
+        return blood_alloc((uint32_t)size, 8u);
+    }
+    if (size == 0u) {
+        return (void *)0;
+    }
+    uintptr_t paddr = (uintptr_t)p;
+    uintptr_t hbase = (uintptr_t)_blood_heap_start;
+    uintptr_t hlim = (uintptr_t)_blood_heap_end;
+    if (paddr < hbase + sizeof(blood_alloc_hdr_t) || paddr > hlim) {
+        blood_halt_trap(18u, (uint32_t)paddr, 0u);
+    }
+    const blood_alloc_hdr_t *old_hdr =
+        (const blood_alloc_hdr_t *)(paddr - sizeof(blood_alloc_hdr_t));
+    if (old_hdr->magic != BLOOD_ALLOC_MAGIC) {
+        blood_halt_trap(18u, (uint32_t)paddr, 1u);
+    }
+    uint32_t new_size = (uint32_t)size;
+    void *np = blood_alloc(new_size, 8u);
+    if (!np) {
+        return (void *)0;
+    }
+    uint32_t copy_n = (old_hdr->size < new_size) ? old_hdr->size : new_size;
+    uint8_t *d = (uint8_t *)np;
+    const uint8_t *s = (const uint8_t *)p;
+    for (uint32_t i = 0; i < copy_n; ++i) d[i] = s[i];
     return np;
 }
 
-ESP_IRAM_ATTR int posix_memalign(void **out, size_t align, size_t size) {
+ESP_IRAM_FN(posix_memalign) int posix_memalign(void **out, size_t align, size_t size) {
+    if (!out || align < sizeof(void *) || align > 4096u || !is_pow2_u32((uint32_t)align)) {
+        return 22; /* EINVAL */
+    }
+    if (size > (size_t)UINT32_MAX) {
+        return 12; /* ENOMEM */
+    }
     void *p = blood_alloc((uint32_t)size, (uint32_t)align);
     if (!p) return 12; /* ENOMEM */
     *out = p;
     return 0;
 }
 
-ESP_IRAM_ATTR void __blood_arena_restore(uint64_t wm) {
-    g_arena_cursor = (uint32_t)wm;
+ESP_IRAM_FN(__blood_arena_restore) void __blood_arena_restore(uint64_t wm) {
+    /* Only rewinds the dedicated scoped arena (never aliases persistent heap!) */
+    if (__blood_arena_base == (void *)0) {
+        __blood_arena_base = (void *)_blood_arena_start;
+    }
+    if (wm > __blood_arena_wm || wm > __blood_arena_cap) {
+        blood_halt_trap(7u, (uint32_t)wm, (uint32_t)__blood_arena_wm);
+    }
     __blood_arena_wm = wm;
 }
 
-ESP_IRAM_ATTR void __blood_arena_foreign_exit(void) {}
+ESP_IRAM_FN(__blood_arena_foreign_exit) void __blood_arena_foreign_exit(void) {
+    blood_halt_trap(98u, 1u, 0u);
+}
 
-ESP_IRAM_ATTR void *__blood_cell_alloc(uint64_t size, uint64_t align, void *blame) {
+ESP_IRAM_FN(__blood_cell_alloc) void *__blood_cell_alloc(uint64_t size, uint64_t align, void *blame) {
     (void)blame;
+    if (size > (uint64_t)UINT32_MAX || align > 4096ull) {
+        blood_halt_trap(7u, (uint32_t)size, (uint32_t)align);
+    }
     void *p = blood_alloc((uint32_t)size, (uint32_t)align);
     if (!p) {
-        ets_printf("[BLOOD TRAP] OOM size=%u\n", (unsigned)size);
-        uart_tx_flush(0);
-        for (;;) esp_wfi();
+        blood_halt_trap(7u, (uint32_t)size, (uint32_t)align);
     }
     return p;
 }
 
-ESP_IRAM_ATTR void __blood_cell_free(void *ptr) { (void)ptr; }
-ESP_IRAM_ATTR void __blood_cell_drop(void *ptr, void *dtor) { (void)ptr; (void)dtor; }
-ESP_IRAM_ATTR void __blood_schedule_drop(void *ptr, void *dtor) { (void)ptr; (void)dtor; }
-ESP_IRAM_ATTR void __blood_schedule_clone(void *dst, void *src) { (void)dst; (void)src; }
-ESP_IRAM_ATTR void __blood_arena_link_drop(void *a, uint64_t b, void *c, uint64_t d, void *e) {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
+ESP_IRAM_FN(__blood_cell_free) void __blood_cell_free(void *ptr) { (void)ptr; }
+
+/* Unsupported host runtime hooks fail loudly instead of silently dropping destructors/state.
+ * Under Full-LTO + --gc-sections, unreferenced hooks add 0 bytes to zero-heap firmware. */
+ESP_FLASH_ATTR void __blood_cell_drop(void *ptr, void *dtor) {
+    (void)ptr; (void)dtor;
+    blood_halt_trap(98u, 2u, 0u);
 }
-ESP_IRAM_ATTR void __blood_rt_init(void) {}
-ESP_IRAM_ATTR void __blood_rt_thread_init(void) {}
-ESP_IRAM_ATTR void __blood_scope_unwind(void *stop) { (void)stop; }
-ESP_IRAM_ATTR int64_t __blood_rt_state_get(uint8_t slot) { (void)slot; return 0; }
-ESP_IRAM_ATTR void __blood_rt_state_set(uint8_t slot, int64_t v) { (void)slot; (void)v; }
+ESP_FLASH_ATTR void __blood_schedule_drop(void *ptr, void *dtor) {
+    (void)ptr; (void)dtor;
+    blood_halt_trap(98u, 3u, 0u);
+}
+ESP_FLASH_ATTR void __blood_schedule_clone(void *dst, void *src) {
+    (void)dst; (void)src;
+    blood_halt_trap(98u, 4u, 0u);
+}
+ESP_FLASH_ATTR void __blood_arena_link_drop(void *a, uint64_t b, void *c, uint64_t d, void *e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    blood_halt_trap(98u, 5u, 0u);
+}
+ESP_IRAM_FN(__blood_rt_init) void __blood_rt_init(void) {
+    __blood_arena_base = (void *)_blood_arena_start;
+    __blood_arena_wm = 0;
+}
+ESP_IRAM_FN(__blood_rt_thread_init) void __blood_rt_thread_init(void) {}
+ESP_FLASH_ATTR void __blood_scope_unwind(void *stop) {
+    (void)stop;
+    blood_halt_trap(98u, 6u, 0u);
+}
+ESP_FLASH_ATTR int64_t __blood_rt_state_get(uint8_t slot) {
+    blood_halt_trap(98u, 7u, (uint32_t)slot);
+}
+ESP_FLASH_ATTR void __blood_rt_state_set(uint8_t slot, int64_t v) {
+    (void)v;
+    blood_halt_trap(98u, 8u, (uint32_t)slot);
+}
 
 /* ============================================================================
  * Compact Blood Trap Handlers (Cold Flash — zero bloat in IRAM)
@@ -247,7 +363,7 @@ void _exit(int code) {
  * Freestanding Memory & String Primitives (RV32 word-accelerated)
  * ============================================================================ */
 
-ESP_IRAM_ATTR void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+ESP_IRAM_FN(memcpy) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
@@ -264,7 +380,7 @@ ESP_IRAM_ATTR void *memcpy(void *restrict dst, const void *restrict src, size_t 
     return dst;
 }
 
-ESP_IRAM_ATTR void *memmove(void *dst, const void *src, size_t n) {
+ESP_IRAM_FN(memmove) void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (d < s) {
@@ -277,7 +393,7 @@ ESP_IRAM_ATTR void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
-ESP_IRAM_ATTR void *memset(void *dst, int c, size_t n) {
+ESP_IRAM_FN(memset) void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t v = (uint8_t)c;
     if (((uintptr_t)d & 3u) == 0u && n >= 4u) {
@@ -293,7 +409,7 @@ ESP_IRAM_ATTR void *memset(void *dst, int c, size_t n) {
     return dst;
 }
 
-ESP_IRAM_ATTR int memcmp(const void *a, const void *b, size_t n) {
+ESP_IRAM_FN(memcmp) int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *pa = (const uint8_t *)a;
     const uint8_t *pb = (const uint8_t *)b;
     while (n--) {
@@ -336,11 +452,13 @@ ESP_FLASH_ATTR static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_o
     }
     uint64_t q = 0u;
     uint64_t r = 0u;
-    for (int i = 63; i >= 0; --i) {
-        r = (r << 1) | ((n >> i) & 1u);
+    for (int i = 0; i < 64; ++i) {
+        r = (r << 1) | ((n >> 63) & 1u);
+        n <<= 1;
+        q <<= 1;
         if (r >= d) {
             r -= d;
-            q |= (1ull << i);
+            q |= 1u;
         }
     }
     if (rem_out) *rem_out = r;

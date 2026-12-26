@@ -182,8 +182,22 @@ test "linear DmaTransfer enforces completion or explicit cancellation" {
     }
 }
 
-test "GPSPI2 master init, polled word/byte transfers, and DMA TX handoff" {
+test "GPSPI2 master init, all 4 SPI modes, polled transfers, and DMA TX handoff" {
     provide { esp_hal.SimBus } {
+        // Verify all 4 SPI modes against Espressif ESP32-C6 spi_ll (CK_IDLE_EDGE, CK_OUT_EDGE):
+        //   Mode 0 -> (0, 0), Mode 1 -> (0, 1), Mode 2 -> (1, 1), Mode 3 -> (1, 0)
+        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode0, clock_div_pre: 0, clock_cnt_n: 7 })
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
+
+        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode1, clock_div_pre: 0, clock_cnt_n: 7 })
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) == 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+
+        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 0, clock_cnt_n: 7 })
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+
         esp_hal.spi.init_master(esp_hal.spi.Config {
             mode: .Mode3,
             clock_div_pre: 1,
@@ -192,7 +206,7 @@ test "GPSPI2 master init, polled word/byte transfers, and DMA TX handoff" {
         let clk_gate = esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.CLK_GATE_REG)
         assert (clk_gate & esp_hal.regs.gpspi2.CLK_EN) != 0
         assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MISC_REG) & esp_hal.regs.gpspi2.CK_IDLE_EDGE) != 0
-        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) == 0
 
         // Polled byte transfer with simulated slave response
         esp_hal.SimControl.set_spi_loopback_rx(0x0000_00EF)
@@ -208,9 +222,11 @@ test "GPSPI2 master init, polled word/byte transfers, and DMA TX handoff" {
         assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.W2_REG) == 0x99AA_BBCC
         assert esp_hal.SimControl.spi_transfers() == 2
 
-        // SPI2 + linear GDMA TX handoff
+        // SPI2 + linear GDMA TX handoff (verify CK_OUT_EDGE from Mode2 is preserved!)
+        esp_hal.spi.init_master(esp_hal.spi.Config { mode: .Mode2, clock_div_pre: 1, clock_cnt_n: 9 })
         let dma_tx = esp_hal.spi.start_dma_tx(0, 0x4080_3000, 32)
         assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.DMA_CONF_REG) & esp_hal.regs.gpspi2.DMA_TX_ENA) != 0
+        assert (esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.USER_REG) & esp_hal.regs.gpspi2.CK_OUT_EDGE) != 0
         assert esp_hal.SimControl.peek_reg(esp_hal.regs.gpspi2.MS_DLEN_REG) == 255
         let done = esp_hal.dma.wait_complete(move dma_tx)
         assert done.completed

@@ -13,8 +13,9 @@ extern "C" {
  * Shared identically by Blood, Rust, and C++ benchmarks for 100% fair HIL tests.
  * ============================================================================ */
 
-#define ESP_IRAM_ATTR  __attribute__((section(".iram1.text")))
-#define ESP_FLASH_ATTR __attribute__((section(".flash.text")))
+#define ESP_IRAM_ATTR     __attribute__((section(".iram1.text")))
+#define ESP_IRAM_FN(name) __attribute__((section(".iram1.text." #name)))
+#define ESP_FLASH_ATTR    __attribute__((section(".flash.text")))
 #define ESP_NOINLINE   __attribute__((noinline))
 
 /* Volatile MMIO access (inlined to single lw/sw via Full-LTO) */
@@ -40,6 +41,9 @@ void     esp_wfi(void);
 void     esp_icache_invalidate(void);
 void     esp_delay_us(uint32_t us);
 uint32_t esp_cpu_freq_mhz(void);
+uint32_t esp_black_box_u32(uint32_t v);
+uint64_t esp_black_box_u64(uint64_t v);
+void     esp_compiler_barrier(void);
 
 /* Zero-heap UART0 / ROM Console */
 void     esp_uart_putc(uint8_t ch);
@@ -51,6 +55,7 @@ void     esp_uart_print_hex32(uint32_t val);
 
 /* Benchmark report helper: prints "BENCH:<name>:<cycles>:<checksum>\n" */
 void     esp_bench_report(const char *name, uint32_t cycles, uint32_t checksum);
+void     esp_bench_print_opt_label(void);
 
 /* Entry point implemented by firmware (Blood, Rust, or C++) */
 int      esp_app_main(void);

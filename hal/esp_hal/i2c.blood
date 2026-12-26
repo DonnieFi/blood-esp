@@ -31,8 +31,9 @@ pub fn Bus.fast_400k(sda: esp_hal.gpio.Pin, scl: esp_hal.gpio.Pin) -> Bus {
     Bus { sda, scl, half_period_cycles: 180 }
 }
 
-/// Create a ~1.9 MHz ultra-fast I2C bus handle for inlined zero-overhead OLED delta bursts.
-/// ESP32-C6 APB GPIO writes naturally pace SCL pulses at ~180 ns without `rdcycle` busy-waits.
+/// Create an overclocked (~1.9 MHz APB-paced) I2C bus handle for OLED burst writes.
+/// Exceeds the standard 400 kHz SSD1306 Fast-Mode spec and skips per-byte ACK checks;
+/// use `Bus.std_100k` or `Bus.fast_400k` with `write_byte`/`read_regs_rs` for spec-compliant I2C.
 pub fn Bus.turbo_oled(sda: esp_hal.gpio.Pin, scl: esp_hal.gpio.Pin) -> Bus {
     Bus { sda, scl, half_period_cycles: 0 }
 }
@@ -207,14 +208,14 @@ pub fn write_byte_fast(bus: Bus, byte: u8) needs { esp_hal.EspBus } {
     esp_hal.EspBus.write32(w1ts, mask_scl)
 }
 
-/// Stream a slice range `data[start..end]` in a single continuous inlined I2C burst
-/// using combined `GPIO_ENABLE_REG` SDA+SCL writes with `sda_high` state tracking!
+/// Stream `data[start..end]` in an overclocked, no-ACK OLED burst using combined
+/// `GPIO_ENABLE_REG` SDA+SCL writes with `sda_hi` state tracking.
 ///
-/// Physics & I2C-spec safety:
-/// - `0 -> 1` (SDA rising) & unchanged bits use ONLY **2 APB writes/bit** (SCL pulls LOW in ~8 ns
-///   actively while SDA rises passively via 4.7k pull-up in ~100 ns -> zero false STOP!).
-/// - `1 -> 0` (SDA falling) pulls SCL LOW first before SDA LOW -> zero false START!
-/// - Cuts APB MMIO writes from 27/byte down to **18–19/byte (~32% faster full-screen OLED flush!)**.
+/// Preconditions / trade-offs:
+/// - Snapshots `GPIO_ENABLE_REG` once; assumes no concurrent IRQ/task modifies other GPIO directions.
+/// - Omits ACK reads and clock-stretching waits; intended only for dedicated SSD1306/SSD1315
+///   display bursts after an ACK-checked command window lock.
+/// - Cuts APB MMIO writes from 27/byte down to 18-19/byte (~32% faster full-screen OLED flush).
 @overflow(wrap)
 pub fn hot_write_burst(bus: Bus, data: [u8], start: u64, end: u64) needs { esp_hal.EspBus } requires end <= data.len() {
     let mask_sda: u32 = 1u32 << bus.sda

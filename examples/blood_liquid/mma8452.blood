@@ -34,14 +34,14 @@ pub fn init(bus: esp_hal.i2c.Bus) -> Device needs { esp_hal.EspBus } {
     if addr == 0 {
         return Device { addr: 0, present: false }
     }
-    // Put into Standby mode (ACTIVE = 0) before modifying config registers
-    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x00)
-    // High-resolution oversampling mode (MODS = 10 -> 0x02)
-    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG2, 0x02)
-    // ±4g full-scale range (FS = 01 -> 512 counts/g in 12-bit mode; captures energetic shakes!)
-    let _ = esp_hal.i2c.write_reg(bus, addr, XYZ_DATA_CFG_REG, 0x01)
-    // 200 Hz data rate (DR = 010 -> 0x10), normal noise, ACTIVE = 1 -> 0x11
-    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x11)
+    // Put into Standby mode (ACTIVE = 0) before modifying config registers; fail if any write NACKs
+    let ok = esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x00)
+        && esp_hal.i2c.write_reg(bus, addr, CTRL_REG2, 0x02)
+        && esp_hal.i2c.write_reg(bus, addr, XYZ_DATA_CFG_REG, 0x01)
+        && esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x11)
+    if !ok {
+        return Device { addr: 0, present: false }
+    }
     Device { addr, present: true }
 }
 

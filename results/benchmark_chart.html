@@ -1,350 +1,913 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-C6 Hardware Benchmarks: Blood vs. Rust vs. C++20</title>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>blood-esp — ESP32-C6 Hardware Benchmark Results</title>
 <style>
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-    color: var(--foreground, #111827);
-  }
-  .wrap {
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  .kpis {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-  }
-  @media (max-width: 560px) {
-    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  .kpi {
-    background: var(--card, #18181b);
-    border: 1px solid var(--border, #27272a);
-    border-radius: var(--radius, 8px);
-    padding: 12px 14px;
-  }
-  .kpi-label {
-    font-size: 11px;
-    color: var(--muted-foreground, #a1a1aa);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 4px;
-  }
-  .kpi-val {
-    font-size: 22px;
-    font-weight: 700;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    color: var(--foreground, #fafafa);
-    line-height: 1.15;
-  }
-  .kpi-val.accent { color: var(--success, #22c55e); }
-  .kpi-sub {
-    font-size: 11px;
-    color: var(--muted-foreground, #a1a1aa);
-    margin-top: 3px;
-  }
-  .panel {
-    background: var(--card, #18181b);
-    border: 1px solid var(--border, #27272a);
-    border-radius: var(--radius, 8px);
-    padding: 16px;
-  }
-  .panel-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 12px;
-  }
-  .panel-title {
-    font-size: 14px;
-    font-weight: 600;
-    margin: 0;
-  }
-  .panel-sub {
-    font-size: 11px;
-    color: var(--muted-foreground, #a1a1aa);
-  }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    font-size: 12px;
-    color: var(--muted-foreground, #a1a1aa);
-    margin-bottom: 10px;
-  }
-  .leg-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .swatch {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
-    display: inline-block;
-  }
-  .c-blood { background: var(--chart-1, #e11d48); }
-  .c-rust  { background: var(--chart-2, #f59e0b); }
-  .c-cpp   { background: var(--chart-3, #3b82f6); }
-  .c-iram  { background: var(--chart-4, #8b5cf6); }
-
-  .chart-box {
-    width: 100%;
-    height: 290px;
-  }
-  .chart-box-sm {
-    width: 100%;
-    height: 175px;
-  }
-  svg {
-    width: 100%;
-    height: 100%;
-    display: block;
-    overflow: visible;
-  }
-  .grid-line {
-    stroke: var(--border, #27272a);
-    stroke-width: 1;
-    stroke-dasharray: 2 3;
-  }
-  .axis-line {
-    stroke: var(--border, #3f3f46);
-    stroke-width: 1.2;
-  }
-  .ref-line {
-    stroke: var(--muted-foreground, #a1a1aa);
-    stroke-width: 1.2;
-    stroke-dasharray: 4 3;
-  }
-  .lbl {
-    fill: var(--muted-foreground, #a1a1aa);
-    font-size: 11px;
-    font-family: var(--font-sans, system-ui, sans-serif);
-  }
-  .lbl-mono {
-    fill: var(--foreground, #fafafa);
-    font-size: 10.5px;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-weight: 600;
-  }
-  .lbl-w {
-    fill: var(--foreground, #fafafa);
-    font-size: 11px;
-    font-weight: 600;
-  }
-  .table-wrap {
-    overflow-x: auto;
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    font-family: var(--font-mono, ui-monospace, monospace);
-  }
-  th, td {
-    padding: 7px 8px;
-    border-bottom: 1px solid var(--border, #27272a);
-    text-align: right;
-    white-space: nowrap;
-  }
-  th:first-child, td:first-child {
-    text-align: left;
-    font-family: var(--font-sans, system-ui, sans-serif);
-    font-weight: 600;
-  }
-  th {
-    font-size: 11px;
-    color: var(--muted-foreground, #a1a1aa);
-    font-family: var(--font-sans, system-ui, sans-serif);
-  }
-  .win {
-    color: var(--success, #22c55e);
-    font-weight: 700;
-  }
+  :root { --bg:#0d1117; --card:#161b22; --fg:#e6edf3; --muted:#8b949e; --border:#30363d; }
+  body { font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); margin:0; padding:24px; }
+  h1 { margin:0 0 8px; font-size:22px; }
+  p.sub { margin:0 0 24px; color:var(--muted); font-size:14px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:18px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  .row { display:grid; grid-template-columns:150px 1fr 90px; align-items:center; gap:8px; margin:6px 0; font-size:12px; }
+  .bar-bg { background:#21262d; height:14px; border-radius:4px; overflow:hidden; }
+  .bar { height:100%; border-radius:4px; }
+  .val { text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="kpis">
-    <div class="kpi">
-      <div class="kpi-label">vs. Safe Rust (-O3)</div>
-      <div class="kpi-val accent">1.32×</div>
-      <div class="kpi-sub">Geomean faster (7/7 wins)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">vs. C++20 (-O3 Flash)</div>
-      <div class="kpi-val accent">1.10×</div>
-      <div class="kpi-sub">Geomean faster (6/7 wins)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Loop Bounds Traps</div>
-      <div class="kpi-val">0 vs 26</div>
-      <div class="kpi-sub">Blood prover vs. Safe Rust</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Blinky Footprint</div>
-      <div class="kpi-val">1.9 KB</div>
-      <div class="kpi-sub">0 B static SRAM · 1.67s build</div>
-    </div>
-  </div>
-
-  <div class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">Blood Auto Speedup Over Safe Rust &amp; C++20 on Physical ESP32-C6 (160 MHz)</h2>
-      <span class="panel-sub">Higher is faster · &gt;1.00× = Blood beats baseline · 3 resets × 7 checksums verified</span>
-    </div>
-    <div class="legend">
-      <span class="leg-item"><span class="swatch c-rust"></span>Blood Auto vs. Safe Rust (-O3 fat-LTO)</span>
-      <span class="leg-item"><span class="swatch c-cpp"></span>Blood Auto vs. C++20 Clang 23 (-O3 LTO Flash)</span>
-      <span class="leg-item"><span class="swatch c-iram"></span>Blood Auto vs. C++20 Manual IRAM_ATTR (-O3 LTO)</span>
-    </div>
-    <div class="chart-box" id="speedup-chart"></div>
-  </div>
-
-  <div class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">Code Footprint &amp; Runtime Bounds Checks (-O3 Benchmark Binaries)</h2>
-      <span class="panel-sub">Lower is better · Blood eliminates 26 Safe Rust bounds panics &amp; halves .rodata</span>
-    </div>
-    <div class="legend">
-      <span class="leg-item"><span class="swatch c-blood"></span>Blood Auto</span>
-      <span class="leg-item"><span class="swatch c-rust"></span>Safe Rust (-O3)</span>
-      <span class="leg-item"><span class="swatch c-cpp"></span>C++20 (-O3 Flash)</span>
-      <span class="leg-item"><span class="swatch c-iram"></span>C++20 (Manual IRAM)</span>
-    </div>
-    <div class="chart-box-sm" id="footprint-chart"></div>
-  </div>
-
-  <div class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">Measured ESP32-C6 Hardware Cycles (CSR_PCCR_MACHINE @ 160 MHz)</h2>
-      <span class="panel-sub">Exact median of 3 hardware resets (0-cycle jitter across runs)</span>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Workload</th>
-            <th>Blood Auto</th>
-            <th>Blood Flash</th>
-            <th>Rust Safe -O3</th>
-            <th>C++20 -O3</th>
-            <th>C++20 IRAM</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td>CRC-32 (10×4 KB)</td><td class="win">450,816</td><td>452,744</td><td>534,128</td><td>493,180</td><td>495,197</td></tr>
-          <tr><td>Telemetry Parse (20×64 fr)</td><td>167,426</td><td>173,198</td><td>299,210</td><td class="win">149,658</td><td>156,556</td></tr>
-          <tr><td>FIR Q15 DSP (10×512×16)</td><td class="win">333,622</td><td>336,556</td><td>470,638</td><td>360,848</td><td>367,078</td></tr>
-          <tr><td>GPIO MMIO Burst (10k wr)</td><td>360,131</td><td>360,451</td><td>360,446</td><td>360,130</td><td class="win">360,118</td></tr>
-          <tr><td>State Machine (Cold XIP)</td><td class="win">43,133</td><td>78,668</td><td>80,830</td><td>78,542</td><td>43,642</td></tr>
-          <tr><td>State Machine (Warm ×10)</td><td class="win">417,939</td><td>421,508</td><td>434,884</td><td>423,001</td><td>423,197</td></tr>
-          <tr><td>FNV-1a Hash (20×4 KB)</td><td class="win">491,905</td><td>493,303</td><td>575,414</td><td>492,529</td><td>492,802</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
+<h1>blood-esp — Physical ESP32-C6 (160 MHz RV32IMAC) Benchmark Results</h1>
+<p class="sub">Generated directly from results/raw/esp32c6_bench_results.json (cycles, lower is better).</p>
+<div id="charts" class="grid"></div>
 <script>
-(function() {
-  const workloads = [
-    { name: "SM Cold",     vsRust: 80830/43133,   vsCpp: 78542/43133,   vsIram: 43642/43133 },
-    { name: "Telemetry",   vsRust: 299210/167426, vsCpp: 149658/167426, vsIram: 156556/167426 },
-    { name: "FIR DSP",     vsRust: 470638/333622, vsCpp: 360848/333622, vsIram: 367078/333622 },
-    { name: "CRC-32",      vsRust: 534128/450816, vsCpp: 493180/450816, vsIram: 495197/450816 },
-    { name: "FNV-1a 4K",   vsRust: 575414/491905, vsCpp: 492529/491905, vsIram: 492802/491905 },
-    { name: "SM Warm",     vsRust: 434884/417939, vsCpp: 423001/417939, vsIram: 423197/417939 },
-    { name: "MMIO 10k",    vsRust: 360446/360131, vsCpp: 360130/360131, vsIram: 360118/360131 },
-    { name: "GEOMEAN",     vsRust: 1.316,         vsCpp: 1.100,         vsIram: 1.022 }
-  ];
-
-  const W = 680, H = 290;
-  const padL = 92, padR = 54, padT = 12, padB = 26;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const maxVal = 2.05;
-  const xOf = v => padL + (v / maxVal) * plotW;
-
-  let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`;
-  for (const t of [0, 0.5, 1.0, 1.5, 2.0]) {
-    const x = xOf(t);
-    s += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT+plotH}" class="${t === 1.0 ? 'ref-line' : 'grid-line'}"/>`;
-    s += `<text x="${x}" y="${H-6}" text-anchor="middle" class="lbl">${t.toFixed(1)}×</text>`;
+const DATA = {
+  "_meta": {
+    "timestamp_utc": "2026-12-26T20:42:50Z",
+    "git_head": "f28b048",
+    "blood": "blood 0.0.24 (store vintage #e480e909)",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
+    "esptool": "esptool v5.5.0",
+    "runs_per_variant": 3
+  },
+  "blood_auto": {
+    "id": "blood_auto",
+    "label": "Blood auto (-O3 IRAM / -Oz Flash)",
+    "lang": "blood",
+    "expected_opt": "auto",
+    "bin_bytes": 68544,
+    "elf_sha256": "e046c2019b71941dac8c7163e38f3ad34fb72866b7d022edf6f8f691a1eda2db",
+    "bin_sha256": "f9ff302c58e14a55299629a42004e73b2027019e838a8efacd726357c52dbbbe",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 544,
+      ".flash.pad": 64736,
+      ".flash.text": 2928,
+      ".iram1.text": 10008,
+      ".dram0.data": 0,
+      ".dram0.bss": 0,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 7,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 7,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 450846,
+      "telemetry_parse": 184984,
+      "dsp_fir_q15": 323506,
+      "mmio_gpio_burst": 360113,
+      "cold_flash_state_machine_cold": 44555,
+      "cold_flash_state_machine_warm": 429702,
+      "fnv1a_4k": 491900
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        450846,
+        450846,
+        450846
+      ],
+      "telemetry_parse": [
+        184984,
+        184984,
+        184984
+      ],
+      "dsp_fir_q15": [
+        323506,
+        323506,
+        323506
+      ],
+      "mmio_gpio_burst": [
+        360113,
+        360113,
+        360113
+      ],
+      "cold_flash_state_machine_cold": [
+        44555,
+        44555,
+        44555
+      ],
+      "cold_flash_state_machine_warm": [
+        429702,
+        429702,
+        429702
+      ],
+      "fnv1a_4k": [
+        491900,
+        491900,
+        491900
+      ]
+    },
+    "checksums_verified": true
+  },
+  "blood_flash": {
+    "id": "blood_flash",
+    "label": "Blood flash (-O3 Flash)",
+    "lang": "blood",
+    "expected_opt": "flash",
+    "bin_bytes": 77584,
+    "elf_sha256": "b7acc8ec8b6557cf19f28ab0c370284df1d8ac64de8a6a7c0b19fea782b2fe53",
+    "bin_sha256": "3978319a3bbbfeeb038ade3986761714ed22d94b5e981ea003c255efa995356c",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 544,
+      ".flash.pad": 64736,
+      ".flash.text": 11968,
+      ".iram1.text": 704,
+      ".dram0.data": 0,
+      ".dram0.bss": 0,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 7,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 7,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 452970,
+      "telemetry_parse": 190360,
+      "dsp_fir_q15": 327580,
+      "mmio_gpio_burst": 360226,
+      "cold_flash_state_machine_cold": 80144,
+      "cold_flash_state_machine_warm": 433648,
+      "fnv1a_4k": 493104
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        452970,
+        452970,
+        452970
+      ],
+      "telemetry_parse": [
+        190360,
+        190360,
+        190360
+      ],
+      "dsp_fir_q15": [
+        327580,
+        327580,
+        327580
+      ],
+      "mmio_gpio_burst": [
+        360226,
+        360226,
+        360266
+      ],
+      "cold_flash_state_machine_cold": [
+        80144,
+        80144,
+        80144
+      ],
+      "cold_flash_state_machine_warm": [
+        433648,
+        433648,
+        433648
+      ],
+      "fnv1a_4k": [
+        493104,
+        493104,
+        493104
+      ]
+    },
+    "checksums_verified": true
+  },
+  "blood_oz": {
+    "id": "blood_oz",
+    "label": "Blood Oz (-Oz Flash)",
+    "lang": "blood",
+    "expected_opt": "oz",
+    "bin_bytes": 75344,
+    "elf_sha256": "ab9a95c1d58cc2e0629319963447de525afa795f3f7210bb57b1e3ac25b2379f",
+    "bin_sha256": "0259dc7e279b5f475e7c46297610d5051d5c5aff778584d8b77cefbf5eb27c02",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 544,
+      ".flash.pad": 64736,
+      ".flash.text": 9736,
+      ".iram1.text": 604,
+      ".dram0.data": 0,
+      ".dram0.bss": 0,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 9,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 7,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 534252,
+      "telemetry_parse": 168208,
+      "dsp_fir_q15": 817034,
+      "mmio_gpio_burst": 380310,
+      "cold_flash_state_machine_cold": 83634,
+      "cold_flash_state_machine_warm": 553601,
+      "fnv1a_4k": 574810
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        534252,
+        534252,
+        534252
+      ],
+      "telemetry_parse": [
+        168208,
+        168208,
+        168208
+      ],
+      "dsp_fir_q15": [
+        817034,
+        817034,
+        817034
+      ],
+      "mmio_gpio_burst": [
+        380310,
+        380310,
+        380310
+      ],
+      "cold_flash_state_machine_cold": [
+        83634,
+        83634,
+        83634
+      ],
+      "cold_flash_state_machine_warm": [
+        553601,
+        553601,
+        553601
+      ],
+      "fnv1a_4k": [
+        574810,
+        574810,
+        574810
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_o3": {
+    "id": "rust_o3",
+    "label": "Rust Safe baseline (-O3, Flash)",
+    "lang": "rust",
+    "expected_opt": "O3",
+    "bin_bytes": 77136,
+    "elf_sha256": "b6fd55552f1a544e55e0d4e563c7a0206173cb5c7586daf8561b575e31759240",
+    "bin_sha256": "7f59b16a4c27d6bc9f4e6fd720014418fc2072e707ab2cedf108fff803c957b2",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1600,
+      ".flash.pad": 63680,
+      ".flash.text": 11532,
+      ".iram1.text": 712,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 514,
+      ".debug_info": 4176,
+      ".debug_aranges": 136,
+      ".debug_ranges": 880,
+      ".debug_str": 4410,
+      ".debug_line": 2405
+    },
+    "traps": {
+      "bounds_check_calls": 26,
+      "kernel_bounds_check_calls": 26,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 2
+    },
+    "cycles_median": {
+      "crc32_slice": 493516,
+      "telemetry_parse": 299374,
+      "dsp_fir_q15": 470768,
+      "mmio_gpio_burst": 360377,
+      "cold_flash_state_machine_cold": 80720,
+      "cold_flash_state_machine_warm": 436614,
+      "fnv1a_4k": 657304
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        493516,
+        493516,
+        493516
+      ],
+      "telemetry_parse": [
+        299374,
+        299374,
+        299374
+      ],
+      "dsp_fir_q15": [
+        470768,
+        470768,
+        470768
+      ],
+      "mmio_gpio_burst": [
+        360377,
+        360377,
+        360377
+      ],
+      "cold_flash_state_machine_cold": [
+        80720,
+        80720,
+        80720
+      ],
+      "cold_flash_state_machine_warm": [
+        436614,
+        436614,
+        436614
+      ],
+      "fnv1a_4k": [
+        657304,
+        657304,
+        657304
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_oz": {
+    "id": "rust_oz",
+    "label": "Rust Safe baseline (-Oz, Flash)",
+    "lang": "rust",
+    "expected_opt": "Oz",
+    "bin_bytes": 73520,
+    "elf_sha256": "74eb2f979f78e5d207390edaa771684582b767bf59699ac7494ba121fdcb2137",
+    "bin_sha256": "dde9247d2f78537e8ca57a94385769b9a245a88fe1d696ac79a193aba9c4c278",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 688,
+      ".flash.pad": 64592,
+      ".flash.text": 7912,
+      ".iram1.text": 644,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 181,
+      ".debug_info": 204,
+      ".debug_aranges": 48,
+      ".debug_ranges": 32,
+      ".debug_str": 609,
+      ".debug_line": 215
+    },
+    "traps": {
+      "bounds_check_calls": 24,
+      "kernel_bounds_check_calls": 24,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 2
+    },
+    "cycles_median": {
+      "crc32_slice": 492637,
+      "telemetry_parse": 288219,
+      "dsp_fir_q15": 1230279,
+      "mmio_gpio_burst": 380252,
+      "cold_flash_state_machine_cold": 75612,
+      "cold_flash_state_machine_warm": 488392,
+      "fnv1a_4k": 574276
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        492637,
+        492637,
+        492637
+      ],
+      "telemetry_parse": [
+        288219,
+        288219,
+        288219
+      ],
+      "dsp_fir_q15": [
+        1230279,
+        1230279,
+        1230279
+      ],
+      "mmio_gpio_burst": [
+        380252,
+        380252,
+        380252
+      ],
+      "cold_flash_state_machine_cold": [
+        75612,
+        75612,
+        75612
+      ],
+      "cold_flash_state_machine_warm": [
+        488392,
+        488392,
+        488392
+      ],
+      "fnv1a_4k": [
+        574276,
+        574276,
+        574276
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_opt_o3": {
+    "id": "rust_opt_o3",
+    "label": "Rust Safe optimized (-O3, Flash, aligned)",
+    "lang": "rust",
+    "expected_opt": "O3_opt",
+    "bin_bytes": 76224,
+    "elf_sha256": "f4987a49b016180e1a96f8c1ab6b8e6f16b609c1e3ace9279bf41f9b4b9921be",
+    "bin_sha256": "4ff3924658864ca966ffff41b9226ab772be52bb1d7ea27658cf88c21b759c61",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1600,
+      ".flash.pad": 63680,
+      ".flash.text": 10612,
+      ".iram1.text": 712,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 488,
+      ".debug_info": 4153,
+      ".debug_aranges": 128,
+      ".debug_ranges": 872,
+      ".debug_str": 4335,
+      ".debug_line": 2385
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 1
+    },
+    "cycles_median": {
+      "crc32_slice": 452284,
+      "telemetry_parse": 165889,
+      "dsp_fir_q15": 321132,
+      "mmio_gpio_burst": 360401,
+      "cold_flash_state_machine_cold": 80056,
+      "cold_flash_state_machine_warm": 433028,
+      "fnv1a_4k": 575279
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        452284,
+        452284,
+        452284
+      ],
+      "telemetry_parse": [
+        165889,
+        165889,
+        165889
+      ],
+      "dsp_fir_q15": [
+        321132,
+        321132,
+        321132
+      ],
+      "mmio_gpio_burst": [
+        360401,
+        360401,
+        360525
+      ],
+      "cold_flash_state_machine_cold": [
+        80056,
+        80056,
+        80056
+      ],
+      "cold_flash_state_machine_warm": [
+        433028,
+        433028,
+        433028
+      ],
+      "fnv1a_4k": [
+        575279,
+        575279,
+        575279
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_opt_iram": {
+    "id": "rust_opt_iram",
+    "label": "Rust Safe optimized (-O3, IRAM, aligned)",
+    "lang": "rust",
+    "expected_opt": "O3_opt_iram",
+    "bin_bytes": 69456,
+    "elf_sha256": "a58bfcfa34f1dc509afca2ed81158e82c3fe774ded78daf35924be1bc0576303",
+    "bin_sha256": "796bc517f28e608577774a4db7ec41df4ed53ad5a995d400d20dd55e6ae4c24c",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1616,
+      ".flash.pad": 63664,
+      ".flash.text": 3840,
+      ".iram1.text": 7484,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 488,
+      ".debug_info": 4153,
+      ".debug_aranges": 128,
+      ".debug_ranges": 872,
+      ".debug_str": 4335,
+      ".debug_line": 2385
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 1
+    },
+    "cycles_median": {
+      "crc32_slice": 453650,
+      "telemetry_parse": 166478,
+      "dsp_fir_q15": 325464,
+      "mmio_gpio_burst": 360127,
+      "cold_flash_state_machine_cold": 44756,
+      "cold_flash_state_machine_warm": 434339,
+      "fnv1a_4k": 575097
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        453650,
+        453650,
+        453650
+      ],
+      "telemetry_parse": [
+        166478,
+        166478,
+        166478
+      ],
+      "dsp_fir_q15": [
+        325464,
+        325464,
+        325464
+      ],
+      "mmio_gpio_burst": [
+        360127,
+        360127,
+        360127
+      ],
+      "cold_flash_state_machine_cold": [
+        44756,
+        44756,
+        44756
+      ],
+      "cold_flash_state_machine_warm": [
+        434339,
+        434339,
+        434339
+      ],
+      "fnv1a_4k": [
+        575097,
+        575097,
+        575097
+      ]
+    },
+    "checksums_verified": true
+  },
+  "cpp_o3": {
+    "id": "cpp_o3",
+    "label": "C++20 idiomatic (-O3 LTO, Flash)",
+    "lang": "cpp20",
+    "expected_opt": "O3",
+    "bin_bytes": 76128,
+    "elf_sha256": "b51315d59074b50d4ca73fa6e066e40cc755d958487036a8bf1e5fd0a64a852a",
+    "bin_sha256": "337123a39a2b955bbb4aeb0851468e9d6f4f6df641a77acf7c62502a2a0a335a",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1456,
+      ".flash.pad": 63824,
+      ".flash.text": 10524,
+      ".iram1.text": 528,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 451972,
+      "telemetry_parse": 149411,
+      "dsp_fir_q15": 355760,
+      "mmio_gpio_burst": 360079,
+      "cold_flash_state_machine_cold": 78006,
+      "cold_flash_state_machine_warm": 419075,
+      "fnv1a_4k": 574368
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        451972,
+        451972,
+        451972
+      ],
+      "telemetry_parse": [
+        149411,
+        149411,
+        149411
+      ],
+      "dsp_fir_q15": [
+        355760,
+        355760,
+        355760
+      ],
+      "mmio_gpio_burst": [
+        360079,
+        360079,
+        360079
+      ],
+      "cold_flash_state_machine_cold": [
+        78006,
+        78006,
+        78006
+      ],
+      "cold_flash_state_machine_warm": [
+        419075,
+        419075,
+        419075
+      ],
+      "fnv1a_4k": [
+        574368,
+        574368,
+        574368
+      ]
+    },
+    "checksums_verified": true
+  },
+  "cpp_oz": {
+    "id": "cpp_oz",
+    "label": "C++20 idiomatic (-Oz LTO, Flash)",
+    "lang": "cpp20",
+    "expected_opt": "Oz",
+    "bin_bytes": 71856,
+    "elf_sha256": "18fc5d54120d322db3d0b4a33b2e4e170d419e4325eeda256b7f20effb43add8",
+    "bin_sha256": "6d28f82c2cb99b988adce65be4b09a65e65a68a8907085f02ea838346e0a55e3",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 688,
+      ".flash.pad": 64592,
+      ".flash.text": 6248,
+      ".iram1.text": 548,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 532937,
+      "telemetry_parse": 286390,
+      "dsp_fir_q15": 891672,
+      "mmio_gpio_burst": 380144,
+      "cold_flash_state_machine_cold": 74293,
+      "cold_flash_state_machine_warm": 482827,
+      "fnv1a_4k": 655858
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        532937,
+        532937,
+        532937
+      ],
+      "telemetry_parse": [
+        286390,
+        286390,
+        286390
+      ],
+      "dsp_fir_q15": [
+        891672,
+        891672,
+        891672
+      ],
+      "mmio_gpio_burst": [
+        380144,
+        380144,
+        380144
+      ],
+      "cold_flash_state_machine_cold": [
+        74293,
+        74293,
+        74293
+      ],
+      "cold_flash_state_machine_warm": [
+        482827,
+        482827,
+        482827
+      ],
+      "fnv1a_4k": [
+        655858,
+        655858,
+        655858
+      ]
+    },
+    "checksums_verified": true
+  },
+  "cpp_o3_iram": {
+    "id": "cpp_o3_iram",
+    "label": "C++20 idiomatic (-O3 LTO, IRAM)",
+    "lang": "cpp20",
+    "expected_opt": "O3_iram",
+    "bin_bytes": 69968,
+    "elf_sha256": "e1a513ca7abbba7daec1478d914450a70e69528914059196d1343a58ef280595",
+    "bin_sha256": "86f56f72ae587508e237a565ef3b92bd5e5c8ec039b30e3d3806622554016cfb",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1456,
+      ".flash.pad": 63824,
+      ".flash.text": 4352,
+      ".iram1.text": 7176,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 495477,
+      "telemetry_parse": 154263,
+      "dsp_fir_q15": 369567,
+      "mmio_gpio_burst": 360066,
+      "cold_flash_state_machine_cold": 43622,
+      "cold_flash_state_machine_warm": 424502,
+      "fnv1a_4k": 492939
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        495477,
+        495477,
+        495477
+      ],
+      "telemetry_parse": [
+        154263,
+        154263,
+        154263
+      ],
+      "dsp_fir_q15": [
+        369567,
+        369567,
+        369567
+      ],
+      "mmio_gpio_burst": [
+        360066,
+        360066,
+        360066
+      ],
+      "cold_flash_state_machine_cold": [
+        43622,
+        43622,
+        43622
+      ],
+      "cold_flash_state_machine_warm": [
+        424502,
+        424502,
+        424502
+      ],
+      "fnv1a_4k": [
+        492939,
+        492939,
+        492939
+      ]
+    },
+    "checksums_verified": true
+  },
+  "cpp_o3_restrict_iram": {
+    "id": "cpp_o3_restrict_iram",
+    "label": "C++20 tuned (-O3 LTO, __restrict__, IRAM, aligned)",
+    "lang": "cpp20",
+    "expected_opt": "O3_restrict_iram",
+    "bin_bytes": 70096,
+    "elf_sha256": "b4ecdc0a41a12ae4b4a6397b9fdc745aa33ffe1c4d17bf197261725e51a5fbd7",
+    "bin_sha256": "d714a9d3cafff8d73363ffed4d52333674660941514c4c5c16d456a05d19fe17",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1456,
+      ".flash.pad": 63824,
+      ".flash.text": 4480,
+      ".iram1.text": 7204,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 453678,
+      "telemetry_parse": 153132,
+      "dsp_fir_q15": 331555,
+      "mmio_gpio_burst": 360066,
+      "cold_flash_state_machine_cold": 43469,
+      "cold_flash_state_machine_warm": 421969,
+      "fnv1a_4k": 492979
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        453678,
+        453678,
+        453678
+      ],
+      "telemetry_parse": [
+        153132,
+        153132,
+        153132
+      ],
+      "dsp_fir_q15": [
+        331555,
+        331555,
+        331555
+      ],
+      "mmio_gpio_burst": [
+        360066,
+        360066,
+        360066
+      ],
+      "cold_flash_state_machine_cold": [
+        43469,
+        43469,
+        43469
+      ],
+      "cold_flash_state_machine_warm": [
+        421969,
+        421969,
+        421969
+      ],
+      "fnv1a_4k": [
+        492979,
+        492979,
+        492979
+      ]
+    },
+    "checksums_verified": true
   }
-
-  const rowH = plotH / workloads.length;
-  const barH = 7;
-  const colors = ["var(--chart-2, #f59e0b)", "var(--chart-3, #3b82f6)", "var(--chart-4, #8b5cf6)"];
-
-  workloads.forEach((w, i) => {
-    const cy = padT + i * rowH + rowH / 2;
-    if (w.name === "GEOMEAN") {
-      s += `<line x1="${padL}" y1="${padT + i * rowH - 2}" x2="${W - padR}" y2="${padT + i * rowH - 2}" class="axis-line"/>`;
-    }
-    s += `<text x="${padL - 8}" y="${cy + 4}" text-anchor="end" class="lbl-w">${w.name}</text>`;
-    const vals = [w.vsRust, w.vsCpp, w.vsIram];
-    vals.forEach((v, j) => {
-      const y = cy - 11 + j * (barH + 1.5);
-      const bw = Math.max(2, xOf(v) - padL);
-      s += `<rect x="${padL}" y="${y}" width="${bw.toFixed(1)}" height="${barH}" rx="2" fill="${colors[j]}"/>`;
-      if (j === 0 || (w.name === "GEOMEAN" && j <= 1) || (w.name === "SM Cold" && j === 1)) {
-        s += `<text x="${(padL + bw + 5).toFixed(1)}" y="${(y + barH - 0.5).toFixed(1)}" class="lbl-mono">${v.toFixed(2)}×</text>`;
-      }
-    });
-  });
-  s += `</svg>`;
-  document.getElementById("speedup-chart").innerHTML = s;
-
-  // Footprint & Bounds Checks Chart (3 grouped metrics side-by-side)
-  const FW = 680, FH = 175;
-  const metrics = [
-    { label: "Total Code (KB)", max: 15, vals: [11.62, 13.34, 11.22, 11.70], fmt: v => v.toFixed(1) + "K" },
-    { label: "Flash .rodata (B)", max: 2100, vals: [800, 1888, 1712, 1712], fmt: v => v + "B" },
-    { label: "Loop Bounds Checks", max: 30, vals: [0, 26, 0, 0], fmt: v => String(v) }
-  ];
-  const fColors = [
-    "var(--chart-1, #e11d48)",
-    "var(--chart-2, #f59e0b)",
-    "var(--chart-3, #3b82f6)",
-    "var(--chart-4, #8b5cf6)"
-  ];
-  const colW = FW / 3;
-  const topY = 26, botY = FH - 26, chH = botY - topY;
-  let f = `<svg viewBox="0 0 ${FW} ${FH}" preserveAspectRatio="xMidYMid meet">`;
-  metrics.forEach((m, mi) => {
-    const ox = mi * colW + 22;
-    const cw = colW - 44;
-    f += `<text x="${ox + cw/2}" y="14" text-anchor="middle" class="lbl-w">${m.label}</text>`;
-    f += `<line x1="${ox}" y1="${botY}" x2="${ox + cw}" y2="${botY}" class="axis-line"/>`;
-    const bw = (cw - 24) / 4;
-    m.vals.forEach((v, bi) => {
-      const h = v === 0 ? 3 : Math.max(4, (v / m.max) * chH);
-      const x = ox + 4 + bi * (bw + 6);
-      const y = botY - h;
-      f += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${fColors[bi]}"/>`;
-      f += `<text x="${(x + bw/2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" class="lbl-mono">${m.fmt(v)}</text>`;
-    });
-    const tags = ["Blood", "Rust", "C++", "C++ IR"];
-    tags.forEach((t, bi) => {
-      const x = ox + 4 + bi * (bw + 6) + bw/2;
-      f += `<text x="${x.toFixed(1)}" y="${FH - 8}" text-anchor="middle" class="lbl">${t}</text>`;
-    });
-  });
-  f += `</svg>`;
-  document.getElementById("footprint-chart").innerHTML = f;
-})();
+};
+const COLORS = {
+  blood_auto: "#f85149",
+  blood_flash: "#ff7b72",
+  rust_o3: "#d29922",
+  rust_opt_o3: "#e3b341",
+  rust_opt_iram: "#f0c869",
+  cpp_o3: "#58a6ff",
+  cpp_o3_iram: "#79c0ff",
+  cpp_o3_restrict_iram: "#a5d6ff",
+};
+const ORDER = Object.keys(COLORS);
+const WORKLOADS = [
+  ["crc32_slice", "crc32_slice (10x4 KB)"],
+  ["telemetry_parse", "telemetry_parse (20x64 frames)"],
+  ["dsp_fir_q15", "dsp_fir_q15 (10x512x16 taps)"],
+  ["mmio_gpio_burst", "mmio_gpio_burst (10k writes)"],
+  ["cold_flash_state_machine_warm", "sm_warm (10x128 pkts)"],
+  ["fnv1a_4k", "fnv1a_4k (20x4 KB)"],
+  ["cold_flash_state_machine_cold", "sm_cold (post I-cache inv)"],
+];
+const root = document.getElementById("charts");
+for (const [k, title] of WORKLOADS) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = `<h2>${title}</h2>`;
+  const vals = ORDER.filter(id => DATA[id]).map(id => [id, DATA[id].cycles_median[k]]);
+  const maxV = Math.max(...vals.map(x => x[1]));
+  for (const [id, v] of vals) {
+    const pct = (v / maxV * 100).toFixed(1);
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<div>${id}</div><div class="bar-bg"><div class="bar" style="width:${pct}%;background:${COLORS[id]}"></div></div><div class="val">${v.toLocaleString()}</div>`;
+    card.appendChild(row);
+  }
+  root.appendChild(card);
+}
 </script>
 </body>
 </html>

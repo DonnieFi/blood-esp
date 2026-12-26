@@ -4,14 +4,17 @@
 
     .section .iram1.vectors, "ax", @progbits
     .balign 256
+    .option push
+    .option norvc
     .global _vector_table
 _vector_table:
-    /* Vectored mtvec entry 0: synchronous exceptions */
+    /* Vectored mtvec entry 0: synchronous exceptions (guaranteed 4-byte slots via norvc) */
     j _trap_handler
     /* Entries 1..31: external/interrupt vectors (all route to _trap_handler for now) */
     .rept 31
     j _trap_handler
     .endr
+    .option pop
 
     .section .iram1.entry, "ax", @progbits
     .global _start
@@ -60,10 +63,11 @@ _start:
     .global _trap_handler
     .type _trap_handler, @function
 _trap_handler:
-    /* Save mcause, mepc, mtval into argument registers and report via ROM printf */
+    /* Save mcause, mepc, mtval before resetting SP to a known-valid SRAM stack */
     csrr a0, mcause
     csrr a1, mepc
     csrr a2, mtval
+    la sp, _stack_top
     call esp_on_cpu_trap
 4:
     wfi

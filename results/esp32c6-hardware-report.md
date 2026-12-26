@@ -1,123 +1,90 @@
 # ESP32-C6 Hardware-in-the-Loop Benchmark Report (`blood-esp`)
 
-**Measured Silicon:** Physical **ESP32-C6 (QFN40, rev v0.2)**, 160 MHz HP RV32IMAC core, 16 MB QSPI Flash (DIO 80 MHz), 512 KB HP SRAM, 40 MHz XTAL.  
-**Toolchains:** `blood 0.0.23 (#304e45c1)` + `blood-esp` RV32IMAC IR/LTO pipeline (LLVM 23.1.8), `rustc 1.99.0` (`riscv32imac-unknown-none-elf`, `fat` LTO, `codegen-units = 1`, `panic = "abort"`), `clang++ 23.1.8` (`-std=c++20 -flto -fno-exceptions -fno-rtti`), `rust-lld 23.1.1`, `esptool 5.5.0`.  
-**Methodology:** All 8 binaries link against the exact same `compiler/rt/` startup, 160 MHz PLL setup, hardware cycle counter (`CSR_PCCR_MACHINE` = `0x7e2`), ROM cache invalidation (`Cache_Invalidate_ICache_Items`), and linker script (`esp32c6.ld`). Every binary was flashed and executed across **3 full hardware resets** (24 runs × 7 workloads = 168 silicon measurements); all 7 reference checksums were verified bit-for-bit (`0x2f245a0a`, `0x5655da5d`, `0x833d4c83`, `0x60093718`, `0x44fdf96a`, `0x3f3c345e`, `0x0bd35dc5`). Raw logs and JSON live in [`results/raw/esp32c6_bench_results.json`](raw/esp32c6_bench_results.json).
+*(Auto-generated from [`results/raw/esp32c6_bench_results.json`](raw/esp32c6_bench_results.json) by [`bench/generate_report.py`](../bench/generate_report.py).)*
+
+- **Measured Silicon:** Physical ESP32-C6 (QFN40, rev v0.2), 160 MHz HP RV32IMAC core, 16 MB QSPI Flash (DIO 80 MHz), 512 KB HP SRAM.
+- **Toolchains:** `blood 0.0.24 (store vintage #e480e909)` (sound default pipeline, no experimental Compact-32), `rustc 1.99.0 (b940084d7 2026-09-28)`, `clang version 23.1.8 (Fedora 23.1.8-2.fc45)`, `esptool v5.5.0`.
+- **Methodology:** All 11 binaries share `compiler/rt/` startup, 160 MHz PLL setup, `CSR_PCCR_MACHINE` (`0x7e2`) hardware cycle counter, `Cache_Invalidate_ICache_Items`, and `esp32c6.ld`. Each binary was flashed and reset 3 times (231 total silicon measurements); all 7 reference checksums were verified bit-for-bit on every run.
 
 ---
 
-## 1. Executive Summary (Geometric Mean Speedups on Real ESP32-C6 Silicon)
+## 1. Summary: Steady-State Throughput vs. Cold-Cache Latency
 
-| Comparison (All 7 Workloads, 160 MHz Hardware Cycles) | Geometric Mean Speedup | Workloads Won / Tied |
-| :--- | ---: | :---: |
-| **Blood (`blood_auto`)** vs. **Safe Rust (`rust_o3`, `-O3` fat-LTO)** | **`1.316×` faster (+31.6%)** | **7 / 7** |
-| **Blood (`blood_auto`)** vs. **C++20 (`cpp_o3`, `-O3 -flto`, Flash)** | **`1.100×` faster (+10.0%)** | **6 / 7** |
-| **Blood (`blood_auto`)** vs. **C++20 (`cpp_o3_iram`, Manual `IRAM_ATTR`)** | **`1.022×` faster (+2.2%)** | **6 / 7** |
-| **Blood Flash-Only (`blood_flash`)** vs. **Safe Rust (`rust_o3`, Flash)** | **`1.197×` faster (+19.7%)** | **7 / 7** |
-| **Blood Flash-Only (`blood_flash`)** vs. **C++20 (`cpp_o3`, Flash)** | **`1.001×` faster (parity)** | **3 / 7** |
+Steady-state geometric mean covers the 6 warm/throughput workloads (`crc32_slice`, `telemetry_parse`, `dsp_fir_q15`, `mmio_gpio_burst`, `sm_warm`, `fnv1a_4k`), separating language/compiler codegen from the Flash-vs-IRAM cold-cache penalty (`sm_cold`). Values `> 1.000x` mean the left-hand Blood variant is faster.
+
+| Comparison | Steady-State Geomean (6 workloads) | `sm_cold` Ratio | All-7 Geomean |
+| --- | ---: | ---: | ---: |
+| Blood `auto` (IRAM) vs. Rust Safe baseline (`rust_o3`, Flash) | 1.232x | 1.812x | 1.302x |
+| Blood `auto` (IRAM) vs. Rust Safe optimized (`rust_opt_o3`, Flash) | 1.009x | 1.797x | 1.095x |
+| Blood `auto` (IRAM) vs. Rust Safe optimized (`rust_opt_iram`, IRAM) | 1.012x | 1.005x | 1.011x |
+| Blood `auto` (IRAM) vs. C++20 idiomatic (`cpp_o3`, Flash) | 1.002x | 1.751x | 1.085x |
+| Blood `auto` (IRAM) vs. C++20 idiomatic (`cpp_o3_iram`, IRAM) | 1.006x | 0.979x | 1.002x |
+| Blood `auto` (IRAM) vs. C++20 tuned (`cpp_o3_restrict_iram`, `__restrict__` + IRAM) | 0.971x | 0.976x | 0.972x |
+| Blood `flash` (Flash) vs. Rust Safe baseline (`rust_o3`, Flash) | 1.221x | 1.007x | 1.188x |
+| Blood `flash` (Flash) vs. Rust Safe optimized (`rust_opt_o3`, Flash) | 0.999x | 0.999x | 0.999x |
+| Blood `flash` (Flash) vs. C++20 idiomatic (`cpp_o3`, Flash) | 0.993x | 0.973x | 0.990x |
 
 ---
 
-## 2. Exact Hardware Cycle Counts (Median of 3 Hardware Resets — 0-Cycle Jitter)
+## 2. Exact Hardware Cycle Medians (`-O3` Variants, 160 MHz)
 
-Lower is better (`160 cycles = 1.000 µs` on ESP32-C6 @ 160 MHz).
+Lower is better (`160 cycles = 1.000 us`). Bold marks the lowest median in each row.
 
-| Workload | **Blood Auto** (Hot-IRAM `-O3` / Cold-Flash `-Oz`) | **Blood Flash** (`-O3`) | **Rust Safe** (`-O3` fat-LTO) | **C++20** (`-O3` LTO, Flash) | **C++20 Manual IRAM** (`-O3` LTO) | Blood Auto vs. Rust `-O3` | Blood Auto vs. C++20 `-O3` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`crc32_slice`** (10×4 KB) | **450,816** | **452,744** | 534,128 | 493,180 | 495,197 | **1.185×** | **1.094×** |
-| **`telemetry_parse`** (20×64 fr) | **167,426** | 173,198 | 299,210 | **149,658** | 156,556 | **1.787×** | 0.894× |
-| **`dsp_fir_q15`** (10×512×16) | **333,622** | **336,556** | 470,638 | 360,848 | 367,078 | **1.411×** | **1.082×** |
-| **`mmio_gpio_burst`** (10k writes) | **360,131** | 360,451 | 360,446 | **360,130** | **360,118** | **1.001×** | **1.000×** |
-| **`sm_cold`** (post I-cache inv) | **43,133** | 78,668 | 80,830 | 78,542 | 43,642 | **1.874×** | **1.821×** |
-| **`sm_warm`** (10×128 pkts) | **417,939** | 421,508 | 434,884 | 423,001 | 423,197 | **1.041×** | **1.012×** |
-| **`fnv1a_4k`** (20×4 KB) | **491,905** | 493,303 | 575,414 | 492,529 | 492,802 | **1.170×** | **1.001×** |
+| Workload | Blood `auto` | Blood `flash` | Rust `o3` | Rust `opt_o3` | Rust `opt_iram` | C++ `o3` | C++ `o3_iram` | C++ `restrict_iram` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `crc32_slice (10x4 KB)` | **450,846** | 452,970 | 493,516 | 452,284 | 453,650 | 451,972 | 495,477 | 453,678 |
+| `telemetry_parse (20x64 fr)` | 184,984 | 190,360 | 299,374 | 165,889 | 166,478 | **149,411** | 154,263 | 153,132 |
+| `dsp_fir_q15 (10x512x16)` | 323,506 | 327,580 | 470,768 | **321,132** | 325,464 | 355,760 | 369,567 | 331,555 |
+| `mmio_gpio_burst (10k writes)` | 360,113 | 360,226 | 360,377 | 360,401 | 360,127 | 360,079 | **360,066** | **360,066** |
+| `sm_warm (10x128 pkts)` | 429,702 | 433,648 | 436,614 | 433,028 | 434,339 | **419,075** | 424,502 | 421,969 |
+| `fnv1a_4k (20x4 KB)` | **491,900** | 493,104 | 657,304 | 575,279 | 575,097 | 574,368 | 492,939 | 492,979 |
+| `sm_cold (post I-cache inv)` | 44,555 | 80,144 | 80,720 | 80,056 | 44,756 | 78,006 | 43,622 | **43,469** |
 
 ### Size-Optimized (`-Oz`) Variants
 
-| Variant | `crc32_slice` | `telemetry_parse` | `dsp_fir_q15` | `mmio_gpio_burst` | `sm_cold` | `sm_warm` | `fnv1a_4k` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Blood (`blood_oz`)** | 533,713 | **207,491** | 1,574,008 | 380,346 | 78,779 | 512,496 | 656,189 |
-| **Rust (`rust_oz`)** | **492,426** | 287,265 | 1,312,413 | 380,239 | 75,804 | 491,430 | **574,335** |
-| **C++20 (`cpp_oz`)** | 532,937 | 286,390 | **891,672** | 380,144 | **74,273** | **482,827** | 655,858 |
+| Workload | Blood `oz` | Rust `oz` | C++ `oz` |
+| --- | ---: | ---: | ---: |
+| `crc32_slice (10x4 KB)` | 534,252 | **492,637** | 532,937 |
+| `telemetry_parse (20x64 fr)` | **168,208** | 288,219 | 286,390 |
+| `dsp_fir_q15 (10x512x16)` | **817,034** | 1,230,279 | 891,672 |
+| `mmio_gpio_burst (10k writes)` | 380,310 | 380,252 | **380,144** |
+| `sm_warm (10x128 pkts)` | 553,601 | 488,392 | **482,827** |
+| `fnv1a_4k (20x4 KB)` | 574,810 | **574,276** | 655,858 |
+| `sm_cold (post I-cache inv)` | 83,634 | 75,612 | **74,293** |
 
 ---
 
-## 3. Binary Footprint, Safety & Bounds-Check Audit (`llvm-size -A` & `llvm-objdump -d`)
+## 3. Code Size, SRAM, Bounds Checks, and Artifact Integrity
 
-| Variant | `.flash.text` | `.iram1.text` | Total Code | `.flash.rodata` (+appdesc) | Kernel Loop Bounds Checks | `unsafe` Lines (User Compute) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Blood (`blood_auto`)** | 1,972 B | 9,652 B | **11,624 B** | **800 B** | **0** *(3 entry `requires`)* | **0** |
-| **Blood (`blood_flash`)** | 10,788 B | 848 B | **11,636 B** | **800 B** | **0** *(3 entry `requires`)* | **0** |
-| **Blood (`blood_oz`)** | 8,776 B | 720 B | 9,496 B | **800 B** | **0** *(7 entry `requires`)* | **0** |
-| **Rust (`rust_o3`)** | 11,520 B | 1,824 B | 13,344 B | 1,888 B | **26** (`panic_bounds_check`) | 0 (`#[forbid(unsafe_code)]`) |
-| **Rust (`rust_oz`)** | 7,896 B | 708 B | 8,604 B | 944 B | **24** (`panic_bounds_check`) | 0 (`#[forbid(unsafe_code)]`) |
-| **C++20 (`cpp_o3`)** | 10,508 B | 708 B | 11,216 B | 1,712 B | 0 *(unchecked UB)* | N/A (all raw memory) |
-| **C++20 (`cpp_o3_iram`)** | 4,340 B | 7,356 B | 11,696 B | 1,712 B | 0 *(unchecked UB)* | N/A (all raw memory) |
-| **C++20 (`cpp_oz`)** | 6,280 B | 612 B | **6,892 B** | 944 B | 0 *(unchecked UB)* | N/A (all raw memory) |
+Kernel bounds-check count inspects the 10 timed benchmark functions (`llvm-objdump -d`); whole-image bounds checks include wrapper/setup code. Blood kernels emit 0 inner bounds checks (with 3 one-time entry `requires` precondition checks on `crc32_compute`, `dsp_fir_q15_kernel`, and `run_sm_pass`) and bound slice lengths via `requires len <= 0xFFFF_FFFF` with `u32` loop counters to avoid RV32 64-bit induction overhead cleanly without unsound IR narrowing (raw `u64` loops without that pattern measure 860,466 cycles on `crc32_slice` and 1,229,201 on `fnv1a_4k`). Static `.dram0.bss` reflects C++/Rust placing benchmark arrays statically (~13.5 KB) while Blood allocates each workload's working buffers (~4–5 KB peak) on the stack; all variants share the same linker-reserved `.dram0.heap` (8 KB) + `.dram0.arena` (8 KB) pool.
 
-> **Honest SRAM Accounting Note:** Blood's minimal freestanding runtime adds **0 bytes** of `.dram0.data` and **0 bytes** of `.dram0.bss` (verified on `examples/blinky` and `examples/linear_dma_sensor`: `Static SRAM = 0 B`). In the benchmark suite itself, Blood allocates each workload's working buffers (`4 KB` / `4.3 KB`) on the SRAM stack inside its `bench_*` frame, whereas C++20 and Rust place all 7 buffers simultaneously in static `.dram0.bss` (`13,504 B`). Peak live working-set SRAM per benchmark is equivalent (~4–5 KB active), while Blood's runtime static tax is **0 B**.
-
----
-
-## 4. Disassembly Proof: Why Blood Wins Each Workload
-
-### A. `crc32_slice` (`450,816` vs. C++20 `493,180` vs. Safe Rust `534,128`)
-Blood's BIR prover discharges `table[idx]` and `data[i]` statically from `requires table.len() >= 256`, our Compact-32 pass narrows `for i in 0..data.len()` to a 32-bit pointer loop, and `--align-loops=4` aligns the loop header to a 4-byte ESP32-C6 fetch boundary (`0x4080231c`):
-
-```asm
-4080231e: lbu   a2, 0x0(a0)     ; zero bounds checks, zero unsafe!
-40802322: xor   a2, a2, a6
-40802326: zext.b a2, a2
-4080232a: slli  a2, a2, 0x2
-4080232c: add   a2, a2, a3
-4080232e: lw    a2, 0x0(a2)     ; table[idx] with ZERO panic_bounds_check!
-40802330: srli  a4, a6, 0x8
-40802334: addi  a0, a0, 0x1
-40802336: xor   a6, a2, a4
-4080233a: bne   a0, a1, 0x4080231e
-```
-
-By contrast, Safe Rust (`rust_o3`) emits a `panic_bounds_check` inside the inner byte loop (`52 B` vs. Blood's clean inner loop), and Clang's `cpp_o3` / `cpp_o3_iram` loop header landed on a 2-byte (`addr % 4 == 2`) boundary, incurring +1 fetch-stall cycle per byte (`+40,960` cycles across 40,960 bytes!).
-
-### B. `dsp_fir_q15` (`333,622` vs. C++20 `360,848` vs. Safe Rust `470,638`)
-- **Why Blood beats C++20 (`1.082×`):** Blood's `mut out: [i32]` vs. `inp: [i32]` and `coeff: [i32]` guarantees LLVM `noalias`, hoisting all 16 FIR coefficients out of the inner sample loop. Idiomatic C++20 (`int32_t* out, const int32_t* inp, const int32_t* coeff`, without manual `__restrict__`) must reload `coeff[0..15]` from SRAM on every sample because `out[i]` could alias `coeff`.
-- **Why Blood beats Safe Rust (`1.411×`):** Blood discharges all inner tap bounds via `requires coeff.len() >= 16 && n <= out.len() && n + 16 <= inp.len()`, emitting **0** bounds checks inside the sample loop (vs. **2** `panic_bounds_check` calls and `362 B` vs. Blood's `344 B` in Rust).
-
-### C. `cold_flash_state_machine` (`43,133` cold vs. C++20 `78,542` vs. Safe Rust `80,830`)
-- Standard Flash-placed C++20 (`78,542`) and Safe Rust (`80,830`) suffer **~35,000 cycles (~220 µs) of QSPI Flash XIP cache misses** immediately after cache invalidation across the 5.6 KB (~178 cache-line) 4-stage protocol engine.
-- Blood's **Automatic Hot-IRAM / Cold-Flash Tiering** places the hot compute stages in zero-wait-state `.iram1.text` at `-O3` (protected from cross-tier inlining into cold Flash callers) and keeps UART/reporting/init in `.flash.text` at `-Oz` — running cold in **`43,133` cycles** (`1.874×` faster than Safe Rust, `1.821×` faster than Flash C++20, and even edging out manually-annotated `IRAM_ATTR` C++20 at `43,642`!).
-
-### D. `telemetry_parse` (`167,426` vs. Safe Rust `299,210` vs. C++20 `149,658`)
-- Blood's BIR prover eliminates all 32 per-byte slice bounds checks inside the loop, running **`1.787×` faster than Safe Rust** (which emits **19** `panic_bounds_check` calls and bloats to `1,082 B` vs. Blood's `628 B`).
-- C++20 (`149,658`, unchecked raw pointer arithmetic) remains `1.119×` ahead of Blood on this single workload because Blood's overflow-safe `off <= blen && blen - off >= 32` guard uses two comparisons vs. C++20's single `off + 32 > len` check.
-
-### E. `mmio_gpio_burst` (`360,131` cycles = `36.01` cycles/write hardware bus limit)
-Even through **three layers of pure-Blood HAL abstraction** (`esp_hal.gpio.Pin <= 30` + static `EspBus` effect + `provide { esp_hal.Hardware }` in [`examples/linear_dma_sensor/main.blood`](../examples/linear_dma_sensor/main.blood)), Full-LTO inlines every MMIO write down to four 16-bit RV32C instructions (`addi`/`sw`/`sw`/`bnez`), matching hand-written C++ volatile pointers to within 1 single cycle out of 360,130 (**0.000% abstraction overhead**).
+| Variant | `.flash.text` | `.iram1.text` | Total Code | `.flash.rodata` (+appdesc) | `.dram0.bss` | Kernel Bounds Calls | Total Bounds Calls | Max Run Jitter (cyc) | ELF SHA-256 (short) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `blood_auto` | 2,928 B | 10,008 B | 12,936 B | 800 B | 0 B | 0 | 7 | 0 | `e046c2019b71` |
+| `blood_flash` | 11,968 B | 704 B | 12,672 B | 800 B | 0 B | 0 | 7 | 40 | `b7acc8ec8b65` |
+| `blood_oz` | 9,736 B | 604 B | 10,340 B | 800 B | 0 B | 0 | 9 | 0 | `ab9a95c1d58c` |
+| `rust_o3` | 11,532 B | 712 B | 12,244 B | 1,856 B | 13,504 B | 26 | 26 | 0 | `b6fd55552f1a` |
+| `rust_oz` | 7,912 B | 644 B | 8,556 B | 944 B | 13,504 B | 24 | 24 | 0 | `74eb2f979f78` |
+| `rust_opt_o3` | 10,612 B | 712 B | 11,324 B | 1,856 B | 13,504 B | 0 | 0 | 124 | `f4987a49b016` |
+| `rust_opt_iram` | 3,840 B | 7,484 B | 11,324 B | 1,872 B | 13,504 B | 0 | 0 | 0 | `a58bfcfa34f1` |
+| `cpp_o3` | 10,524 B | 528 B | 11,052 B | 1,712 B | 13,504 B | 0 | 0 | 0 | `b51315d59074` |
+| `cpp_oz` | 6,248 B | 548 B | 6,796 B | 944 B | 13,504 B | 0 | 0 | 0 | `18fc5d54120d` |
+| `cpp_o3_iram` | 4,352 B | 7,176 B | 11,528 B | 1,712 B | 13,504 B | 0 | 0 | 0 | `e1a513ca7abb` |
+| `cpp_o3_restrict_iram` | 4,480 B | 7,204 B | 11,684 B | 1,712 B | 13,504 B | 0 | 0 | 0 | `b4ecdc0a41a1` |
 
 ---
 
-## 5. Build Speed Comparison (Incremental / Single-Target on Host)
+## 4. Reproducing These Results
 
-| Step | Measured Latency |
-| :--- | ---: |
-| Blood workspace `blood test` (23 tests incl. `SimBus` HAL, `blood_liquid`, and all 7 bench checksums) | **1.16 s** |
-| Blood incremental `blood check` (all 6 workspace packages) | **1.55 s** |
-| Blood full ESP32-C6 RV32IMAC build (`blood-esp build --tiering auto --opt O3`) | **1.93 – 2.29 s** |
-| ESP32-C6 flash (`esptool` @ 921,600 baud) | **0.20 s** |
-| Rust `cargo build --release --target riscv32imac-unknown-none-elf` (1-file touch) | **0.45 s** |
-| C++20 Clang 23 `build.sh` (all 3 variants `-O3`, `-Oz`, `-O3 IRAM`) | **1.68 s** |
+```sh
+# 1. Build all 11 firmware variants (Blood, Safe Rust, C++20)
+bash bench/blood_bench/build.sh
+bash bench/rust_bench/build.sh
+bash bench/cpp_bench/build.sh
 
----
-
-## 6. Reproducing These Results
-
-```bash
-# 1. Verify toolchain health
-./tools/blood-esp doctor
-
-# 2. Run all host-side Blood PAC + HAL (SimBus) + benchmark checksum tests
-blood test
-
-# 3. Run all 8 binaries (Blood / Rust / C++20) live on your ESP32-C6
+# 2. Flash and measure all 11 variants on physical ESP32-C6 silicon
 python3 bench/run_benchmarks.py --port /dev/serial/by-id/<YOUR-ESP32-C6-PORT> --runs 3
+
+# 3. Regenerate this report and HTML chart directly from JSON
+python3 bench/generate_report.py
 ```

@@ -92,7 +92,7 @@ def monitor_serial(
     stop_marker: str | None = None,
     reset: bool = True,
     stream: bool = False,
-) -> str:
+) -> tuple[str, bool]:
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         attrs = termios.tcgetattr(fd)
@@ -121,6 +121,8 @@ def monitor_serial(
         buf = bytearray()
         deadline = time.time() + timeout if timeout > 0 else float("inf")
         marker_b = stop_marker.encode("utf-8") if stop_marker else None
+        matched = marker_b is None
+        keep_full = not (stream and timeout <= 0 and marker_b is None)
         try:
             while time.time() < deadline:
                 r, _, _ = select.select([fd], [], [], 0.1)
@@ -130,16 +132,18 @@ def monitor_serial(
                     except BlockingIOError:
                         continue
                     if chunk:
-                        buf.extend(chunk)
+                        if keep_full:
+                            buf.extend(chunk)
                         if stream:
                             sys.stdout.write(chunk.decode("utf-8", errors="replace"))
                             sys.stdout.flush()
                         if marker_b and marker_b in buf:
+                            matched = True
                             time.sleep(0.05)
                             break
         except KeyboardInterrupt:
             pass
-        return buf.decode("utf-8", errors="replace")
+        return buf.decode("utf-8", errors="replace"), matched
     finally:
         os.close(fd)
 
@@ -156,6 +160,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
+        experimental_compact32=args.experimental_compact32,
+        opt_label=args.opt_label,
     )
     if args.json:
         print(json.dumps(asdict(stats), indent=2))
@@ -164,7 +170,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(f"  Stage ms: blood-ir={stats.blood_ir_ms}  retarget={stats.retarget_ms}  lto-opt={stats.lto_opt_ms}  llc+lld={stats.codegen_link_ms}")
         print(f"  Tiering={stats.tiering} ({stats.opt_level}): IRAM hot={len(stats.hot_iram_functions)}, Flash cold={len(stats.cold_flash_functions)}")
         print(f"  User IR traps: bounds={stats.prover_bounds_traps_in_user_ir}, overflow={stats.prover_overflow_traps_in_user_ir}")
-        for sec in (".flash.appdesc", ".flash.rodata", ".flash.text", ".iram1.text", ".dram0.data", ".dram0.bss"):
+        for sec in (".flash.appdesc", ".flash.rodata", ".flash.text", ".iram1.text", ".dram0.data", ".dram0.bss", ".dram0.heap", ".dram0.arena"):
             if sec in stats.sections:
                 print(f"  {sec:16s} {stats.sections[sec]:8d} B")
     return 0
@@ -176,7 +182,10 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
-    monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=not args.no_reset, stream=True)
+    _, matched = monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=not args.no_reset, stream=True)
+    if not matched:
+        print(f"\n[blood-esp] timed out waiting for marker: {args.stop_marker}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -192,10 +201,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         flash_patterns=args.flash_fn,
         noinline_patterns=args.noinline_fn,
         keep_ir=args.keep_ir,
+        experimental_compact32=args.experimental_compact32,
+        opt_label=args.opt_label,
     )
     print(f"Built {stats.bin_path} in {stats.total_ms:.0f} ms; flashing {args.port}...")
     flash_bin(Path(stats.bin_path), args.port, baud=args.baud)
-    monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=True, stream=True)
+    _, matched = monitor_serial(args.port, timeout=args.timeout, stop_marker=args.stop_marker, reset=True, stream=True)
+    if not matched:
+        print(f"\n[blood-esp] timed out waiting for marker: {args.stop_marker}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -204,13 +218,17 @@ def cmd_size(args: argparse.Namespace) -> int:
     flash_code = secs.get(".flash.text", 0)
     flash_ro = secs.get(".flash.appdesc", 0) + secs.get(".flash.rodata", 0)
     iram_code = secs.get(".iram1.text", 0)
-    dram_static = secs.get(".dram0.data", 0) + secs.get(".dram0.bss", 0)
+    dram_data = secs.get(".dram0.data", 0)
+    dram_bss = secs.get(".dram0.bss", 0)
+    dram_heap = secs.get(".dram0.heap", 0)
+    dram_arena = secs.get(".dram0.arena", 0)
     print(f"ELF: {args.elf_path}")
     print(f"  Flash .text   : {flash_code:8d} B")
     print(f"  Flash .rodata : {flash_ro:8d} B")
     print(f"  IRAM  .text   : {iram_code:8d} B")
     print(f"  Total Code    : {flash_code + iram_code:8d} B")
-    print(f"  Static SRAM   : {dram_static:8d} B (.data={secs.get('.dram0.data', 0)} + .bss={secs.get('.dram0.bss', 0)})")
+    print(f"  Static SRAM   : {dram_data + dram_bss:8d} B (.data={dram_data} + .bss={dram_bss})")
+    print(f"  Reserved Pool : {dram_heap + dram_arena:8d} B (.heap={dram_heap} + .arena={dram_arena})")
     return 0
 
 
@@ -245,6 +263,8 @@ def main() -> int:
         p.add_argument("--flash-fn", action="append", default=[])
         p.add_argument("--noinline-fn", action="append", default=[])
         p.add_argument("--keep-ir", action="store_true")
+        p.add_argument("--experimental-compact32", action="store_true", help="Opt-in experimental i64->i32 loop narrowing (unsound on general IR)")
+        p.add_argument("--opt-label", default=None, help="Optional BENCH_OPT_LABEL string passed to C intrinsics")
         p.add_argument("--json", action="store_true")
 
     pb = sub.add_parser("build", help="Compile Blood package to ESP32-C6 RV32IMAC ELF + .bin")

@@ -51,10 +51,11 @@ build_variant() {
     local name="$1"
     local opt_flag="$2"
     local opt_label="$3"
-    shift 3
+    local align_loops="$4"
+    shift 4
     local extra_defs=("$@")
 
-    echo "=== Building C++20 variant: $name ($opt_flag, label=$opt_label) ==="
+    echo "=== Building C++20 variant: $name ($opt_flag, label=$opt_label, align_loops=$align_loops) ==="
 
     # Compile C++20 benchmark + hardware intrinsics to LLVM bitcode for Full-LTO
     clang++ "${TARGET_FLAGS[@]}" -std=c++20 -fno-exceptions -fno-rtti \
@@ -68,11 +69,16 @@ build_variant() {
         "$RT_DIR/esp_intrinsics.c" \
         -o "$BUILD_DIR/${name}_intrinsics.bc"
 
-    # Full-LTO via llvm-link + clang LTO codegen (LLVM 23.1.8 end-to-end)
+    # Full-LTO via llvm-link + clang LTO codegen
     llvm-link "$BUILD_DIR/${name}_main.bc" "$BUILD_DIR/${name}_intrinsics.bc" \
         -o "$BUILD_DIR/${name}_linked.bc"
 
-    clang "${CODEGEN_FLAGS[@]}" "$opt_flag" -c \
+    local align_args=()
+    if [[ "$align_loops" == "yes" ]]; then
+        align_args=(-falign-loops=4)
+    fi
+
+    clang "${CODEGEN_FLAGS[@]}" "$opt_flag" "${align_args[@]}" -c \
         "$BUILD_DIR/${name}_linked.bc" \
         -o "$BUILD_DIR/${name}_lto.o"
 
@@ -96,9 +102,10 @@ build_variant() {
     llvm-size -A "$BUILD_DIR/${name}.elf"
 }
 
-build_variant "cpp_o3"      "-O3" "O3"
-build_variant "cpp_oz"      "-Oz" "Oz"
-build_variant "cpp_o3_iram" "-O3" "O3_iram" -DIRAM_HOT
+build_variant "cpp_o3"               "-O3" "O3"               "no"
+build_variant "cpp_oz"               "-Oz" "Oz"               "no"
+build_variant "cpp_o3_iram"          "-O3" "O3_iram"          "no"  -DIRAM_HOT
+build_variant "cpp_o3_restrict_iram" "-O3" "O3_restrict_iram" "yes" -DIRAM_HOT -DUSE_RESTRICT
 
-echo "=== All 3 C++20 variants built successfully ==="
+echo "=== All 4 C++20 variants built successfully ==="
 ls -lh "$BUILD_DIR"/*.elf "$BUILD_DIR"/*.bin

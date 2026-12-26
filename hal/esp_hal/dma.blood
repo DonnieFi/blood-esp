@@ -40,14 +40,12 @@ pub struct DmaReceipt {
     pub completed: bool
 }
 
-/// Linear handle representing an **in-flight ESP32-C6 GDMA transfer**.
+/// Linear handle representing an in-flight ESP32-C6 GDMA transfer lifecycle.
 ///
-/// Unlike Rust's affine types — where `core::mem::forget(transfer)` silently leaks an
-/// active DMA transfer while the hardware keeps reading/writing freed stack memory —
-/// Blood's `linear struct` makes dropping, leaking, or forgetting a `DmaTransfer` a
-/// **compile-time error** (`linear_not_consumed`).
-///
-/// Every code path MUST consume the transfer via `wait_complete(move tx)` or `cancel(move tx)`.
+/// Blood's `linear struct` enforces at compile time (`linear_not_consumed`) that every
+/// control-flow path consumes the handle via `wait_complete(move tx)` or `cancel(move tx)`.
+/// Note: this prototype models handle consumption only; it does not yet reserve exclusive
+/// hardware channel tokens or own the underlying SRAM descriptor/payload memory.
 pub linear struct DmaTransfer {
     priv channel: Channel
     priv periph: u32
@@ -126,27 +124,40 @@ pub fn start_spi_tx(
     start_mem_to_periph(channel, PERIPH_SPI2, desc_addr, len)
 }
 
-/// Non-blocking poll: returns `true` when the hardware signals TX EOF or DONE.
+/// Non-blocking poll: returns `true` when the entire TX descriptor chain finishes (`OUT_TOTAL_EOF`).
 pub fn is_done(tx: DmaTransfer) -> bool needs { esp_hal.EspBus } {
     let raw = esp_hal.EspBus.read32(out_int_raw_reg(tx.channel))
-    let done_mask = esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW
-    (raw & done_mask) != 0
+    (raw & esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW) != 0
 }
 
-/// Block until the in-flight GDMA transfer completes, clear interrupt flags,
-/// emit a fence, and consume the linear `DmaTransfer`.
+/// Block (with a bounded spin limit) until the entire GDMA TX descriptor chain completes
+/// (`OUT_TOTAL_EOF`), clear interrupt flags, emit a fence, and consume `DmaTransfer`.
+/// Returns `completed: false` and stops the channel if the hardware times out.
 pub fn wait_complete(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus } {
     let ch = tx.channel
     let periph = tx.periph
     let desc_addr = tx.desc_addr
     let bytes_requested = tx.bytes_requested
     let raw_reg = out_int_raw_reg(ch)
-    let done_mask = esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW | esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW
+    let total_eof = esp_hal.regs.gdma.OUT_TOTAL_EOF_CH0_INT_RAW
+    let clear_mask = esp_hal.regs.gdma.OUT_DONE_CH0_INT_RAW | esp_hal.regs.gdma.OUT_EOF_CH0_INT_RAW | total_eof
 
-    while (esp_hal.EspBus.read32(raw_reg) & done_mask) == 0 {
-        ()
+    let finished = loop (spins: u32 = 0) {
+        if (esp_hal.EspBus.read32(raw_reg) & total_eof) != 0 {
+            break true
+        }
+        if spins >= 1_000_000 {
+            break false
+        }
+        continue(spins + 1)
     }
-    esp_hal.EspBus.write32(out_int_clr_reg(ch), done_mask)
+    if !finished {
+        esp_hal.EspBus.write32(out_link_reg(ch), esp_hal.regs.gdma.OUTLINK_STOP_CH0)
+        let conf0 = out_conf0_reg(ch)
+        esp_hal.EspBus.write32(conf0, esp_hal.regs.gdma.OUT_RST_CH0)
+        esp_hal.EspBus.write32(conf0, 0)
+    }
+    esp_hal.EspBus.write32(out_int_clr_reg(ch), clear_mask)
     esp_hal.EspBus.fence()
 
     // Consume linear handle by destructuring in its home namespace
@@ -156,7 +167,7 @@ pub fn wait_complete(move tx: DmaTransfer) -> DmaReceipt needs { esp_hal.EspBus 
         periph,
         desc_addr,
         bytes_requested,
-        completed: true,
+        completed: finished,
     }
 }
 

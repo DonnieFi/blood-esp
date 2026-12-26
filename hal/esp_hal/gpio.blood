@@ -1,10 +1,11 @@
 namespace esp_hal.gpio
 
-/// Refinement-typed ESP32-C6 GPIO pin number (valid range: GPIO0..=GPIO30).
+/// Refinement-typed ESP32-C6 GPIO pin number (hardware index range: GPIO0..=GPIO30).
 ///
 /// Literals like `8` are proven `<= 30` at compile time with zero runtime check;
-/// out-of-range literals like `31` are rejected at compile time!
-/// Dynamic values can be validated via `Pin.check(raw)` -> `Option<Pin>`.
+/// out-of-range literals like `31` are rejected at compile time. Note that on typical
+/// ESP32-C6 modules, GPIO24..=GPIO30 are connected to internal SPI Flash / VDD_SPI;
+/// callers are responsible for board-level pin allocation.
 pub type Pin = u8 where self <= 30
 
 /// Internal pull resistor configuration for GPIO inputs.
@@ -97,7 +98,8 @@ pub fn is_output_high(pin: Pin) -> bool needs { esp_hal.EspBus } {
     (esp_hal.EspBus.read32(esp_hal.regs.gpio.OUT_REG) & mask) != 0
 }
 
-/// Atomically toggle `pin`'s output state via `OUT_W1TC_REG` / `OUT_W1TS_REG`.
+/// Toggle `pin`'s output state via a read of `OUT_REG` followed by `OUT_W1TC_REG`/`OUT_W1TS_REG`.
+/// Note: the read-modify-write sequence is not atomic with respect to concurrent IRQ writers.
 @inline
 pub fn toggle(pin: Pin) -> () needs { esp_hal.EspBus } {
     if is_output_high(pin) { set_low(pin) } else { set_high(pin) }

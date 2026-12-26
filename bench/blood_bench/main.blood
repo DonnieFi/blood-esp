@@ -19,6 +19,7 @@ extern service Esp {
     fn putc(ch: u8) -> () = "esp_uart_putc"
     fn print_u32(val: u32) -> () = "esp_uart_print_u32"
     fn print_hex32(val: u32) -> () = "esp_uart_print_hex32"
+    fn print_opt_label() -> () = "esp_bench_print_opt_label"
     fn flush() -> () = "esp_uart_flush"
 }
 
@@ -55,14 +56,20 @@ priv fn report_bench(name: str, cycles: u32, checksum: u32) needs { Esp } {
 
 // ============================================================================
 // Workload 1: crc32_slice (10 x 4096 B, expected checksum 0x2f245a0a)
-// Blood's BIR prover eliminates ALL bounds checks on both `data[i]` and `table[idx]`!
+// Sound `requires data.len() <= 0xFFFF_FFFF` + `u32` induction avoids 64-bit
+// loop arithmetic on RV32 while keeping 100% checked slice safety.
 // ============================================================================
 @overflow(wrap)
-pub fn crc32_compute(data: [u8], table: [u32], init: u32) -> u32 requires table.len() >= 256 {
+pub fn crc32_compute(data: [u8], table: [u32], init: u32) -> u32
+    requires table.len() >= 256 && data.len() <= 0xFFFF_FFFFu64
+{
     let crc: u32 = init
-    for i in 0..data.len() {
-        let idx = ((crc ^ data[i].to_u32()) & 0xFF).to_u64()
-        crc = table[idx] ^ (crc >> 8)
+    let n: u32 = data.len().to_u32()
+    let i: u32 = 0
+    while i < n {
+        let idx = (crc ^ data[i.to_u64()].to_u32()) & 0xFF
+        crc = table[idx.to_u64()] ^ (crc >> 8)
+        i = i + 1
     }
     crc ^ 0xFFFF_FFFF
 }
@@ -96,6 +103,7 @@ priv fn bench_crc32_slice() needs { Esp } {
     init_buf_4k(mut buf)
     init_crc32_table(mut table)
 
+    let s0 = Esp.black_box_u64(0)
     let data_len = Esp.black_box_u64(4096)
     let table_len = Esp.black_box_u64(256)
     buf[0] = Esp.black_box_u32(buf[0].to_u32()).to_u8()
@@ -107,7 +115,7 @@ priv fn bench_crc32_slice() needs { Esp } {
     let t0 = Esp.read_cycles()
     Esp.compiler_barrier()
     for _iter in 0..10u64 {
-        let c = crc32_compute(buf[0..data_len], table[0..table_len], state)
+        let c = crc32_compute(buf[s0..data_len], table[s0..table_len], state)
         checksum = checksum ^ c
         state = c ^ 0xFFFF_FFFF
     }
@@ -175,51 +183,54 @@ priv fn init_telemetry_buf(mut buf: [u8]) requires buf.len() >= 2048 {
 }
 
 @overflow(wrap)
-pub fn telemetry_parse_frames(buf: [u8], n_frames: u64, seed: u32) -> u32
-    requires n_frames <= 0xFFFF_FFFF
+pub fn telemetry_parse_frames(buf: [u8], n_frames: u32, seed: u32) -> u32
+    requires buf.len() <= 0xFFFF_FFFFu64
 {
     let digest: u32 = seed
     let last_seq: u32 = 0
     let has_prev: bool = false
     let valid_count: u32 = 0
-    let blen = buf.len()
+    let blen: u32 = buf.len().to_u32()
 
-    let off: u64 = 0
-    for _f in 0..n_frames {
+    let off: u32 = 0
+    let f: u32 = 0
+    while f < n_frames {
         if off > blen || blen - off < 32 {
             break
         }
-        let magic = buf[off].to_u32() | (buf[off + 1].to_u32() << 8)
-        let seq = buf[off + 2].to_u32() | (buf[off + 3].to_u32() << 8)
-        let temp_u = buf[off + 4].to_u32()
-            | (buf[off + 5].to_u32() << 8)
-            | (buf[off + 6].to_u32() << 16)
-            | (buf[off + 7].to_u32() << 24)
+        let o = off.to_u64()
+        let magic = buf[o].to_u32() | (buf[o + 1].to_u32() << 8)
+        let seq = buf[o + 2].to_u32() | (buf[o + 3].to_u32() << 8)
+        let temp_u = buf[o + 4].to_u32()
+            | (buf[o + 5].to_u32() << 8)
+            | (buf[o + 6].to_u32() << 16)
+            | (buf[o + 7].to_u32() << 24)
         let temp_mc = temp_u.to_i32()
-        let pressure_pa = buf[off + 8].to_u32()
-            | (buf[off + 9].to_u32() << 8)
-            | (buf[off + 10].to_u32() << 16)
-            | (buf[off + 11].to_u32() << 24)
-        let humidity = buf[off + 12].to_u32() | (buf[off + 13].to_u32() << 8)
-        let flags = buf[off + 14].to_u32() | (buf[off + 15].to_u32() << 8)
-        let ch0 = buf[off + 16].to_u32()
-            | (buf[off + 17].to_u32() << 8)
-            | (buf[off + 18].to_u32() << 16)
-            | (buf[off + 19].to_u32() << 24)
-        let ch1 = buf[off + 20].to_u32()
-            | (buf[off + 21].to_u32() << 8)
-            | (buf[off + 22].to_u32() << 16)
-            | (buf[off + 23].to_u32() << 24)
-        let ch2 = buf[off + 24].to_u32()
-            | (buf[off + 25].to_u32() << 8)
-            | (buf[off + 26].to_u32() << 16)
-            | (buf[off + 27].to_u32() << 24)
-        let ch3 = buf[off + 28].to_u32()
-            | (buf[off + 29].to_u32() << 8)
-            | (buf[off + 30].to_u32() << 16)
-            | (buf[off + 31].to_u32() << 24)
+        let pressure_pa = buf[o + 8].to_u32()
+            | (buf[o + 9].to_u32() << 8)
+            | (buf[o + 10].to_u32() << 16)
+            | (buf[o + 11].to_u32() << 24)
+        let humidity = buf[o + 12].to_u32() | (buf[o + 13].to_u32() << 8)
+        let flags = buf[o + 14].to_u32() | (buf[o + 15].to_u32() << 8)
+        let ch0 = buf[o + 16].to_u32()
+            | (buf[o + 17].to_u32() << 8)
+            | (buf[o + 18].to_u32() << 16)
+            | (buf[o + 19].to_u32() << 24)
+        let ch1 = buf[o + 20].to_u32()
+            | (buf[o + 21].to_u32() << 8)
+            | (buf[o + 22].to_u32() << 16)
+            | (buf[o + 23].to_u32() << 24)
+        let ch2 = buf[o + 24].to_u32()
+            | (buf[o + 25].to_u32() << 8)
+            | (buf[o + 26].to_u32() << 16)
+            | (buf[o + 27].to_u32() << 24)
+        let ch3 = buf[o + 28].to_u32()
+            | (buf[o + 29].to_u32() << 8)
+            | (buf[o + 30].to_u32() << 16)
+            | (buf[o + 31].to_u32() << 24)
 
         off = off + 32
+        f = f + 1
 
         if magic != 0xB10D { continue }
         if has_prev && seq <= last_seq { continue }
@@ -245,15 +256,17 @@ priv fn bench_telemetry_parse() needs { Esp } {
     let buf: [u8; 2048] = [0; 2048]
     init_telemetry_buf(mut buf)
 
+    let s0 = Esp.black_box_u64(0)
     let buf_len = Esp.black_box_u64(2048)
-    let n_frames = Esp.black_box_u64(64)
+    let n_frames = Esp.black_box_u32(64)
+    buf[0] = Esp.black_box_u32(buf[0].to_u32()).to_u8()
     let acc = Esp.black_box_u32(0x1234_5678)
 
     Esp.compiler_barrier()
     let t0 = Esp.read_cycles()
     Esp.compiler_barrier()
     for iter in 0..20u64 {
-        acc = telemetry_parse_frames(buf[0..buf_len], n_frames, acc ^ iter.to_u32())
+        acc = telemetry_parse_frames(buf[s0..buf_len], n_frames, acc ^ iter.to_u32())
     }
     Esp.compiler_barrier()
     let t1 = Esp.read_cycles()
@@ -269,15 +282,19 @@ priv fn bench_telemetry_parse() needs { Esp } {
 // prover-elides ALL bounds checks via `requires`!
 // ============================================================================
 @overflow(wrap)
-pub fn dsp_fir_q15_kernel(mut out: [i32], inp: [i32], coeff: [i32], n: u64)
-    requires coeff.len() >= 16 && n <= out.len() && n + 16 <= inp.len()
+pub fn dsp_fir_q15_kernel(mut out: [i32], inp: [i32], coeff: [i32], n: u32)
+    requires coeff.len() >= 16 && n <= 0xFFFF_FFEFu32 && n.to_u64() <= out.len() && n.to_u64() + 16 <= inp.len()
 {
-    for i in 0..n {
+    let i: u32 = 0
+    while i < n {
         let acc: i32 = 0
-        for k in 0..16u64 {
-            acc = acc + inp[i + k] * coeff[k]
+        let k: u32 = 0
+        while k < 16 {
+            acc = acc + inp[(i + k).to_u64()] * coeff[k.to_u64()]
+            k = k + 1
         }
-        out[i] = acc >> 15
+        out[i.to_u64()] = acc >> 15
+        i = i + 1
     }
 }
 
@@ -319,18 +336,22 @@ priv fn bench_dsp_fir_q15() needs { Esp } {
     let coeff: [i32; 16] = [0; 16]
     init_fir_bufs(mut fir_a, mut fir_b, mut coeff)
 
-    let n = Esp.black_box_u64(512)
-    // Pass coeff[0] through opaque barrier so LLVM cannot constant-fold coefficients!
+    let s0 = Esp.black_box_u64(0)
+    let n = Esp.black_box_u32(512)
+    let inp_len = Esp.black_box_u64(528)
+    let coeff_len = Esp.black_box_u64(16)
+    // Pass values and slice extents through opaque barriers so LLVM cannot specialize or constant-fold
     coeff[0] = Esp.black_box_u32(coeff[0].to_u32()).to_i32()
+    fir_a[0] = Esp.black_box_u32(fir_a[0].to_u32()).to_i32()
 
     Esp.compiler_barrier()
     let t0 = Esp.read_cycles()
     Esp.compiler_barrier()
     for iter in 0..10u64 {
         if (iter & 1) == 0 {
-            dsp_fir_q15_kernel(mut fir_b, fir_a, coeff, n)
+            dsp_fir_q15_kernel(mut fir_b[s0..inp_len], fir_a[s0..inp_len], coeff[s0..coeff_len], n)
         } else {
-            dsp_fir_q15_kernel(mut fir_a, fir_b, coeff, n)
+            dsp_fir_q15_kernel(mut fir_a[s0..inp_len], fir_b[s0..inp_len], coeff[s0..coeff_len], n)
         }
     }
     Esp.compiler_barrier()
@@ -809,6 +830,8 @@ priv fn init_sm_packets(mut pkts: [u32]) requires pkts.len() >= 512 {
 priv fn bench_cold_flash_sm() needs { Esp } {
     let pkts: [u32; 512] = [0; 512]
     init_sm_packets(mut pkts)
+    let s0 = Esp.black_box_u64(0)
+    let pkts_len = Esp.black_box_u64(512)
     pkts[0] = Esp.black_box_u32(pkts[0])
 
     let seed_cold = Esp.black_box_u32(0x2026_C601)
@@ -816,7 +839,7 @@ priv fn bench_cold_flash_sm() needs { Esp } {
     Esp.compiler_barrier()
     let tc0 = Esp.read_cycles()
     Esp.compiler_barrier()
-    let cold_res = run_sm_pass(pkts, seed_cold)
+    let cold_res = run_sm_pass(pkts[s0..pkts_len], seed_cold)
     Esp.compiler_barrier()
     let tc1 = Esp.read_cycles()
     Esp.compiler_barrier()
@@ -827,7 +850,7 @@ priv fn bench_cold_flash_sm() needs { Esp } {
     let tw0 = Esp.read_cycles()
     Esp.compiler_barrier()
     for _iter in 0..10u64 {
-        warm_res = run_sm_pass(pkts, warm_res)
+        warm_res = run_sm_pass(pkts[s0..pkts_len], warm_res)
     }
     Esp.compiler_barrier()
     let tw1 = Esp.read_cycles()
@@ -842,10 +865,15 @@ priv fn bench_cold_flash_sm() needs { Esp } {
 // Workload 6: fnv1a_4k (20 x 4096 B, expected 0x0bd35dc5)
 // ============================================================================
 @overflow(wrap)
-pub fn fnv1a_compute(data: [u8], init: u32) -> u32 {
+pub fn fnv1a_compute(data: [u8], init: u32) -> u32
+    requires data.len() <= 0xFFFF_FFFFu64
+{
     let h: u32 = init
-    for i in 0..data.len() {
-        h = (h ^ data[i].to_u32()) * 0x0100_0193
+    let n: u32 = data.len().to_u32()
+    let i: u32 = 0
+    while i < n {
+        h = (h ^ data[i.to_u64()].to_u32()) * 0x0100_0193
+        i = i + 1
     }
     h
 }
@@ -854,6 +882,7 @@ pub fn fnv1a_compute(data: [u8], init: u32) -> u32 {
 priv fn bench_fnv1a_4k() needs { Esp } {
     let buf: [u8; 4096] = [0; 4096]
     init_buf_4k(mut buf)
+    let s0 = Esp.black_box_u64(0)
     let data_len = Esp.black_box_u64(4096)
     buf[0] = Esp.black_box_u32(buf[0].to_u32()).to_u8()
 
@@ -863,7 +892,7 @@ priv fn bench_fnv1a_4k() needs { Esp } {
     let t0 = Esp.read_cycles()
     Esp.compiler_barrier()
     for iter in 0..20u64 {
-        h = fnv1a_compute(buf[0..data_len], h ^ iter.to_u32())
+        h = fnv1a_compute(buf[s0..data_len], h ^ iter.to_u32())
     }
     Esp.compiler_barrier()
     let t1 = Esp.read_cycles()
@@ -879,7 +908,9 @@ priv fn bench_fnv1a_4k() needs { Esp } {
 @overflow(wrap)
 pub fn main() -> u8 {
     provide { blood_bench.Esp } {
-        write_str("=== BENCH_START lang=blood opt=auto ===\n")
+        write_str("=== BENCH_START lang=blood opt=")
+        Esp.print_opt_label()
+        write_str(" ===\n")
         write_str("CPU_MHZ=")
         Esp.print_u32(Esp.cpu_freq_mhz())
         Esp.putc('\n')
@@ -945,6 +976,10 @@ priv fn verify_all_checksums_zero_heap() {
         h3 = (h3 ^ fir_a[i].to_u32()) * 0x0100_0193
     }
     assert h3 == 0x833D_4C83
+
+    // 4. mmio_gpio_burst checksum
+    let c4: u32 = (5000u32 * 2) ^ 0x6009_1008
+    assert c4 == 0x6009_3718
 
     // 5a & 5b. cold_flash_state_machine
     let pkts: [u32; 512] = [0; 512]

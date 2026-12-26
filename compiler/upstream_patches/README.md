@@ -8,6 +8,10 @@ These patches target upstream [`anomalyco/blood`](https://github.com/anomalyco/b
 - **Branch:** `dev`
 - **Base Commit SHA:** `856bb9c191729a25328182660baef236cba8e7e4` (`fix(bsqlite): gate FTS5 MATCH on PRAGMA trusted_schema = OFF (#6179)`)
 - **Verified Toolchain:** `blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)` + `llc` (LLVM 23.1.8 with `riscv32` backend)
+- **Known Limitations (WIP Upstream Prototype):**
+  - `0001` currently emits `riscv32im[a][f]c-unknown-none-elf` as the IR `target triple`; LLVM `llc` / `libLLVM` target lookup requires `riscv32-unknown-none-elf` with ISA extensions passed separately via `-mattr` / `"target-features"` (the included test passed `-mtriple=riscv32-unknown-none-elf` explicitly).
+  - `blood 0.0.24` modified `compiler/codegen/target_profile.blood` (`+8/-5` lines in `bafc61c2`), so `0001` requires a small rebase when applying on `v0.0.24+`.
+  - Follow-ups before upstream landing: verify 5–7 byte `CAbi.RiscVIlp32` aggregate layout against Clang (`[2 x i32]` vs `i40`/`i48`/`i56`), honor requested cell alignment in `embedded.blood`, disable TLS on single-core targets without startup TLS init, and wire `__blood_embedded_trap` into a full compile-link-boot integration test.
 
 ## Patches
 

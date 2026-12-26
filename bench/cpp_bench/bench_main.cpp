@@ -34,6 +34,12 @@ static void esp_bench_report(const char *name, uint32_t cycles, uint32_t checksu
 #define BENCH_HOT
 #endif
 
+#ifdef USE_RESTRICT
+#define BENCH_RESTRICT __restrict__
+#else
+#define BENCH_RESTRICT
+#endif
+
 #ifndef BENCH_OPT_LABEL
 #define BENCH_OPT_LABEL "O3"
 #endif
@@ -304,7 +310,7 @@ static void bench_telemetry_parse() noexcept {
  * Workload 3: dsp_fir_q15 (idiomatic C++ pointers without __restrict__)
  * ============================================================================ */
 ESP_NOINLINE BENCH_HOT
-void dsp_fir_q15_kernel(int32_t* out, const int32_t* inp, const int32_t* coeff, size_t n) noexcept {
+void dsp_fir_q15_kernel(int32_t* BENCH_RESTRICT out, const int32_t* BENCH_RESTRICT inp, const int32_t* BENCH_RESTRICT coeff, size_t n) noexcept {
     for (size_t i = 0; i < n; ++i) {
         int32_t acc = 0;
         for (size_t k = 0; k < 16; ++k) {

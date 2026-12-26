@@ -48,13 +48,18 @@ build_variant() {
     local name="$1"
     local profile="$2"
     local cargo_dir="$3"
-    shift 3
+    local align_loops="$4"
+    shift 4
     local extra_cargo=("$@")
 
-    echo "=== Building Rust variant: $name (profile=$profile) ==="
+    echo "=== Building Rust variant: $name (profile=$profile, align_loops=$align_loops, args=${extra_cargo[*]:-none}) ==="
     (
         cd "$SCRIPT_DIR"
-        cargo build --target riscv32imac-unknown-none-elf --profile "$profile" "${extra_cargo[@]}"
+        if [[ "$align_loops" == "yes" ]]; then
+            RUSTFLAGS="-C llvm-args=-align-loops=4" cargo build --target riscv32imac-unknown-none-elf --profile "$profile" "${extra_cargo[@]}"
+        else
+            RUSTFLAGS="" cargo build --target riscv32imac-unknown-none-elf --profile "$profile" "${extra_cargo[@]}"
+        fi
     )
 
     local staticlib="$SCRIPT_DIR/target/riscv32imac-unknown-none-elf/${cargo_dir}/librust_bench.a"
@@ -82,8 +87,10 @@ build_variant() {
     llvm-size -A "$BUILD_DIR/${name}.elf"
 }
 
-build_variant "rust_o3" "release"   "release"
-build_variant "rust_oz" "release-z" "release-z" --features opt-oz
+build_variant "rust_o3"       "release"   "release"   "no"
+build_variant "rust_oz"       "release-z" "release-z" "no"  --features opt-oz
+build_variant "rust_opt_o3"   "release"   "release"   "yes" --features opt-safe
+build_variant "rust_opt_iram" "release"   "release"   "yes" --features "opt-safe,iram-hot"
 
-echo "=== All Rust variants built successfully ==="
+echo "=== All 4 Rust variants built successfully ==="
 ls -lh "$BUILD_DIR"/*.elf "$BUILD_DIR"/*.bin

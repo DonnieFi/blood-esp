@@ -1,225 +1,253 @@
 {
+  "_meta": {
+    "timestamp_utc": "2026-12-26T20:42:50Z",
+    "git_head": "f28b048",
+    "blood": "blood 0.0.24 (store vintage #e480e909)",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
+    "esptool": "esptool v5.5.0",
+    "runs_per_variant": 3
+  },
   "blood_auto": {
     "id": "blood_auto",
-    "label": "Blood (Auto Hot-IRAM -O3 / Cold-Flash -Oz)",
+    "label": "Blood auto (-O3 IRAM / -Oz Flash)",
     "lang": "blood",
-    "bin_bytes": 67616,
+    "expected_opt": "auto",
+    "bin_bytes": 68544,
+    "elf_sha256": "e046c2019b71941dac8c7163e38f3ad34fb72866b7d022edf6f8f691a1eda2db",
+    "bin_sha256": "f9ff302c58e14a55299629a42004e73b2027019e838a8efacd726357c52dbbbe",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 544,
       ".flash.pad": 64736,
-      ".flash.text": 1972,
-      ".iram1.text": 9652,
+      ".flash.text": 2928,
+      ".iram1.text": 10008,
       ".dram0.data": 0,
       ".dram0.bss": 0,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
-      "bounds_check_calls": 4,
-      "requires_trap_calls": 3,
+      "bounds_check_calls": 7,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 7,
       "other_panic_calls": 0
     },
     "cycles_median": {
-      "crc32_slice": 450816,
-      "telemetry_parse": 167426,
-      "dsp_fir_q15": 333622,
-      "mmio_gpio_burst": 360131,
-      "cold_flash_state_machine_cold": 43133,
-      "cold_flash_state_machine_warm": 417939,
-      "fnv1a_4k": 491905
+      "crc32_slice": 450846,
+      "telemetry_parse": 184984,
+      "dsp_fir_q15": 323506,
+      "mmio_gpio_burst": 360113,
+      "cold_flash_state_machine_cold": 44555,
+      "cold_flash_state_machine_warm": 429702,
+      "fnv1a_4k": 491900
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        450816,
-        450816,
-        450816
+        450846,
+        450846,
+        450846
       ],
       "telemetry_parse": [
-        167426,
-        167426,
-        167426
+        184984,
+        184984,
+        184984
       ],
       "dsp_fir_q15": [
-        333622,
-        333622,
-        333622
+        323506,
+        323506,
+        323506
       ],
       "mmio_gpio_burst": [
-        360131,
-        360131,
-        360131
+        360113,
+        360113,
+        360113
       ],
       "cold_flash_state_machine_cold": [
-        43133,
-        43133,
-        43133
+        44555,
+        44555,
+        44555
       ],
       "cold_flash_state_machine_warm": [
-        417939,
-        417939,
-        417939
+        429702,
+        429702,
+        429702
       ],
       "fnv1a_4k": [
-        491905,
-        491905,
-        491905
+        491900,
+        491900,
+        491900
       ]
     },
     "checksums_verified": true
   },
   "blood_flash": {
     "id": "blood_flash",
-    "label": "Blood (Flash-only -O3)",
+    "label": "Blood flash (-O3 Flash)",
     "lang": "blood",
-    "bin_bytes": 76432,
+    "expected_opt": "flash",
+    "bin_bytes": 77584,
+    "elf_sha256": "b7acc8ec8b6557cf19f28ab0c370284df1d8ac64de8a6a7c0b19fea782b2fe53",
+    "bin_sha256": "3978319a3bbbfeeb038ade3986761714ed22d94b5e981ea003c255efa995356c",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 544,
       ".flash.pad": 64736,
-      ".flash.text": 10788,
-      ".iram1.text": 848,
+      ".flash.text": 11968,
+      ".iram1.text": 704,
       ".dram0.data": 0,
       ".dram0.bss": 0,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
-      "bounds_check_calls": 4,
-      "requires_trap_calls": 3,
+      "bounds_check_calls": 7,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 7,
       "other_panic_calls": 0
     },
     "cycles_median": {
-      "crc32_slice": 452744,
-      "telemetry_parse": 173198,
-      "dsp_fir_q15": 336556,
-      "mmio_gpio_burst": 360451,
-      "cold_flash_state_machine_cold": 78668,
-      "cold_flash_state_machine_warm": 421508,
-      "fnv1a_4k": 493303
+      "crc32_slice": 452970,
+      "telemetry_parse": 190360,
+      "dsp_fir_q15": 327580,
+      "mmio_gpio_burst": 360226,
+      "cold_flash_state_machine_cold": 80144,
+      "cold_flash_state_machine_warm": 433648,
+      "fnv1a_4k": 493104
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        452744,
-        452744,
-        452744
+        452970,
+        452970,
+        452970
       ],
       "telemetry_parse": [
-        173198,
-        173198,
-        173198
+        190360,
+        190360,
+        190360
       ],
       "dsp_fir_q15": [
-        336556,
-        336556,
-        336556
+        327580,
+        327580,
+        327580
       ],
       "mmio_gpio_burst": [
-        360451,
-        360451,
-        360451
+        360226,
+        360226,
+        360266
       ],
       "cold_flash_state_machine_cold": [
-        78668,
-        78668,
-        78668
+        80144,
+        80144,
+        80144
       ],
       "cold_flash_state_machine_warm": [
-        421508,
-        421508,
-        421508
+        433648,
+        433648,
+        433648
       ],
       "fnv1a_4k": [
-        493303,
-        493303,
-        493303
+        493104,
+        493104,
+        493104
       ]
     },
     "checksums_verified": true
   },
   "blood_oz": {
     "id": "blood_oz",
-    "label": "Blood (Flash -Oz)",
+    "label": "Blood Oz (-Oz Flash)",
     "lang": "blood",
-    "bin_bytes": 74416,
+    "expected_opt": "oz",
+    "bin_bytes": 75344,
+    "elf_sha256": "ab9a95c1d58cc2e0629319963447de525afa795f3f7210bb57b1e3ac25b2379f",
+    "bin_sha256": "0259dc7e279b5f475e7c46297610d5051d5c5aff778584d8b77cefbf5eb27c02",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 544,
       ".flash.pad": 64736,
-      ".flash.text": 8776,
-      ".iram1.text": 720,
+      ".flash.text": 9736,
+      ".iram1.text": 604,
       ".dram0.data": 0,
       ".dram0.bss": 0,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
-      "bounds_check_calls": 4,
+      "bounds_check_calls": 9,
+      "kernel_bounds_check_calls": 0,
       "requires_trap_calls": 7,
       "other_panic_calls": 0
     },
     "cycles_median": {
-      "crc32_slice": 533713,
-      "telemetry_parse": 207491,
-      "dsp_fir_q15": 1574008,
-      "mmio_gpio_burst": 380346,
-      "cold_flash_state_machine_cold": 78779,
-      "cold_flash_state_machine_warm": 512496,
-      "fnv1a_4k": 656189
+      "crc32_slice": 534252,
+      "telemetry_parse": 168208,
+      "dsp_fir_q15": 817034,
+      "mmio_gpio_burst": 380310,
+      "cold_flash_state_machine_cold": 83634,
+      "cold_flash_state_machine_warm": 553601,
+      "fnv1a_4k": 574810
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        533713,
-        533713,
-        533713
+        534252,
+        534252,
+        534252
       ],
       "telemetry_parse": [
-        207491,
-        207491,
-        207491
+        168208,
+        168208,
+        168208
       ],
       "dsp_fir_q15": [
-        1574008,
-        1574008,
-        1574008
+        817034,
+        817034,
+        817034
       ],
       "mmio_gpio_burst": [
-        380346,
-        380346,
-        380346
+        380310,
+        380310,
+        380310
       ],
       "cold_flash_state_machine_cold": [
-        78779,
-        78779,
-        78779
+        83634,
+        83634,
+        83634
       ],
       "cold_flash_state_machine_warm": [
-        512496,
-        512496,
-        512496
+        553601,
+        553601,
+        553601
       ],
       "fnv1a_4k": [
-        656189,
-        656189,
-        656189
+        574810,
+        574810,
+        574810
       ]
     },
     "checksums_verified": true
   },
   "rust_o3": {
     "id": "rust_o3",
-    "label": "Rust no_std (Safe, -O3 fat-LTO, Flash)",
+    "label": "Rust Safe baseline (-O3, Flash)",
     "lang": "rust",
+    "expected_opt": "O3",
     "bin_bytes": 77136,
+    "elf_sha256": "b6fd55552f1a544e55e0d4e563c7a0206173cb5c7586daf8561b575e31759240",
+    "bin_sha256": "7f59b16a4c27d6bc9f4e6fd720014418fc2072e707ab2cedf108fff803c957b2",
     "sections": {
       ".flash.appdesc": 256,
-      ".flash.rodata": 1632,
-      ".flash.pad": 63648,
-      ".flash.text": 11520,
-      ".iram1.text": 1824,
+      ".flash.rodata": 1600,
+      ".flash.pad": 63680,
+      ".flash.text": 11532,
+      ".iram1.text": 712,
       ".dram0.data": 0,
-      ".dram0.bss": 13536,
-      ".dram0.arena": 16384,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99,
       ".debug_abbrev": 514,
       ".debug_info": 4176,
@@ -230,71 +258,76 @@
     },
     "traps": {
       "bounds_check_calls": 26,
+      "kernel_bounds_check_calls": 26,
       "requires_trap_calls": 0,
       "other_panic_calls": 2
     },
     "cycles_median": {
-      "crc32_slice": 534128,
-      "telemetry_parse": 299210,
-      "dsp_fir_q15": 470638,
-      "mmio_gpio_burst": 360446,
-      "cold_flash_state_machine_cold": 80830,
-      "cold_flash_state_machine_warm": 434884,
-      "fnv1a_4k": 575414
+      "crc32_slice": 493516,
+      "telemetry_parse": 299374,
+      "dsp_fir_q15": 470768,
+      "mmio_gpio_burst": 360377,
+      "cold_flash_state_machine_cold": 80720,
+      "cold_flash_state_machine_warm": 436614,
+      "fnv1a_4k": 657304
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        534128,
-        534128,
-        534128
+        493516,
+        493516,
+        493516
       ],
       "telemetry_parse": [
-        299210,
-        299210,
-        299210
+        299374,
+        299374,
+        299374
       ],
       "dsp_fir_q15": [
-        470638,
-        470638,
-        470638
+        470768,
+        470768,
+        470768
       ],
       "mmio_gpio_burst": [
-        360446,
-        360446,
-        360446
+        360377,
+        360377,
+        360377
       ],
       "cold_flash_state_machine_cold": [
-        80830,
-        80830,
-        80830
+        80720,
+        80720,
+        80720
       ],
       "cold_flash_state_machine_warm": [
-        434884,
-        434884,
-        434884
+        436614,
+        436614,
+        436614
       ],
       "fnv1a_4k": [
-        575414,
-        575414,
-        575414
+        657304,
+        657304,
+        657304
       ]
     },
     "checksums_verified": true
   },
   "rust_oz": {
     "id": "rust_oz",
-    "label": "Rust no_std (Safe, -Oz fat-LTO, Flash)",
+    "label": "Rust Safe baseline (-Oz, Flash)",
     "lang": "rust",
-    "bin_bytes": 73504,
+    "expected_opt": "Oz",
+    "bin_bytes": 73520,
+    "elf_sha256": "74eb2f979f78e5d207390edaa771684582b767bf59699ac7494ba121fdcb2137",
+    "bin_sha256": "dde9247d2f78537e8ca57a94385769b9a245a88fe1d696ac79a193aba9c4c278",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 688,
       ".flash.pad": 64592,
-      ".flash.text": 7896,
-      ".iram1.text": 708,
+      ".flash.text": 7912,
+      ".iram1.text": 644,
       ".dram0.data": 0,
       ".dram0.bss": 13504,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99,
       ".debug_abbrev": 181,
       ".debug_info": 204,
@@ -305,144 +338,315 @@
     },
     "traps": {
       "bounds_check_calls": 24,
+      "kernel_bounds_check_calls": 24,
       "requires_trap_calls": 0,
       "other_panic_calls": 2
     },
     "cycles_median": {
-      "crc32_slice": 492426,
-      "telemetry_parse": 287265,
-      "dsp_fir_q15": 1312413,
-      "mmio_gpio_burst": 380239,
-      "cold_flash_state_machine_cold": 75804,
-      "cold_flash_state_machine_warm": 491430,
-      "fnv1a_4k": 574335
+      "crc32_slice": 492637,
+      "telemetry_parse": 288219,
+      "dsp_fir_q15": 1230279,
+      "mmio_gpio_burst": 380252,
+      "cold_flash_state_machine_cold": 75612,
+      "cold_flash_state_machine_warm": 488392,
+      "fnv1a_4k": 574276
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        492426,
-        492426,
-        492426
+        492637,
+        492637,
+        492637
       ],
       "telemetry_parse": [
-        287265,
-        287265,
-        287265
+        288219,
+        288219,
+        288219
       ],
       "dsp_fir_q15": [
-        1312413,
-        1312413,
-        1312413
+        1230279,
+        1230279,
+        1230279
       ],
       "mmio_gpio_burst": [
-        380239,
-        380239,
-        381519
+        380252,
+        380252,
+        380252
       ],
       "cold_flash_state_machine_cold": [
-        75804,
-        75804,
-        75804
+        75612,
+        75612,
+        75612
       ],
       "cold_flash_state_machine_warm": [
-        491430,
-        491430,
-        491430
+        488392,
+        488392,
+        488392
       ],
       "fnv1a_4k": [
-        574335,
-        574335,
-        574335
+        574276,
+        574276,
+        574276
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_opt_o3": {
+    "id": "rust_opt_o3",
+    "label": "Rust Safe optimized (-O3, Flash, aligned)",
+    "lang": "rust",
+    "expected_opt": "O3_opt",
+    "bin_bytes": 76224,
+    "elf_sha256": "f4987a49b016180e1a96f8c1ab6b8e6f16b609c1e3ace9279bf41f9b4b9921be",
+    "bin_sha256": "4ff3924658864ca966ffff41b9226ab772be52bb1d7ea27658cf88c21b759c61",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1600,
+      ".flash.pad": 63680,
+      ".flash.text": 10612,
+      ".iram1.text": 712,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 488,
+      ".debug_info": 4153,
+      ".debug_aranges": 128,
+      ".debug_ranges": 872,
+      ".debug_str": 4335,
+      ".debug_line": 2385
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 1
+    },
+    "cycles_median": {
+      "crc32_slice": 452284,
+      "telemetry_parse": 165889,
+      "dsp_fir_q15": 321132,
+      "mmio_gpio_burst": 360401,
+      "cold_flash_state_machine_cold": 80056,
+      "cold_flash_state_machine_warm": 433028,
+      "fnv1a_4k": 575279
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        452284,
+        452284,
+        452284
+      ],
+      "telemetry_parse": [
+        165889,
+        165889,
+        165889
+      ],
+      "dsp_fir_q15": [
+        321132,
+        321132,
+        321132
+      ],
+      "mmio_gpio_burst": [
+        360401,
+        360401,
+        360525
+      ],
+      "cold_flash_state_machine_cold": [
+        80056,
+        80056,
+        80056
+      ],
+      "cold_flash_state_machine_warm": [
+        433028,
+        433028,
+        433028
+      ],
+      "fnv1a_4k": [
+        575279,
+        575279,
+        575279
+      ]
+    },
+    "checksums_verified": true
+  },
+  "rust_opt_iram": {
+    "id": "rust_opt_iram",
+    "label": "Rust Safe optimized (-O3, IRAM, aligned)",
+    "lang": "rust",
+    "expected_opt": "O3_opt_iram",
+    "bin_bytes": 69456,
+    "elf_sha256": "a58bfcfa34f1dc509afca2ed81158e82c3fe774ded78daf35924be1bc0576303",
+    "bin_sha256": "796bc517f28e608577774a4db7ec41df4ed53ad5a995d400d20dd55e6ae4c24c",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1616,
+      ".flash.pad": 63664,
+      ".flash.text": 3840,
+      ".iram1.text": 7484,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99,
+      ".debug_abbrev": 488,
+      ".debug_info": 4153,
+      ".debug_aranges": 128,
+      ".debug_ranges": 872,
+      ".debug_str": 4335,
+      ".debug_line": 2385
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 1
+    },
+    "cycles_median": {
+      "crc32_slice": 453650,
+      "telemetry_parse": 166478,
+      "dsp_fir_q15": 325464,
+      "mmio_gpio_burst": 360127,
+      "cold_flash_state_machine_cold": 44756,
+      "cold_flash_state_machine_warm": 434339,
+      "fnv1a_4k": 575097
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        453650,
+        453650,
+        453650
+      ],
+      "telemetry_parse": [
+        166478,
+        166478,
+        166478
+      ],
+      "dsp_fir_q15": [
+        325464,
+        325464,
+        325464
+      ],
+      "mmio_gpio_burst": [
+        360127,
+        360127,
+        360127
+      ],
+      "cold_flash_state_machine_cold": [
+        44756,
+        44756,
+        44756
+      ],
+      "cold_flash_state_machine_warm": [
+        434339,
+        434339,
+        434339
+      ],
+      "fnv1a_4k": [
+        575097,
+        575097,
+        575097
       ]
     },
     "checksums_verified": true
   },
   "cpp_o3": {
     "id": "cpp_o3",
-    "label": "C++20 Clang 23 (-O3 LTO, Flash)",
+    "label": "C++20 idiomatic (-O3 LTO, Flash)",
     "lang": "cpp20",
-    "bin_bytes": 76112,
+    "expected_opt": "O3",
+    "bin_bytes": 76128,
+    "elf_sha256": "b51315d59074b50d4ca73fa6e066e40cc755d958487036a8bf1e5fd0a64a852a",
+    "bin_sha256": "337123a39a2b955bbb4aeb0851468e9d6f4f6df641a77acf7c62502a2a0a335a",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 1456,
       ".flash.pad": 63824,
-      ".flash.text": 10508,
-      ".iram1.text": 708,
+      ".flash.text": 10524,
+      ".iram1.text": 528,
       ".dram0.data": 0,
       ".dram0.bss": 13504,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
       "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
       "requires_trap_calls": 0,
       "other_panic_calls": 0
     },
     "cycles_median": {
-      "crc32_slice": 493180,
-      "telemetry_parse": 149658,
-      "dsp_fir_q15": 360848,
-      "mmio_gpio_burst": 360130,
-      "cold_flash_state_machine_cold": 78542,
-      "cold_flash_state_machine_warm": 423001,
-      "fnv1a_4k": 492529
+      "crc32_slice": 451972,
+      "telemetry_parse": 149411,
+      "dsp_fir_q15": 355760,
+      "mmio_gpio_burst": 360079,
+      "cold_flash_state_machine_cold": 78006,
+      "cold_flash_state_machine_warm": 419075,
+      "fnv1a_4k": 574368
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        493180,
-        493180,
-        493180
+        451972,
+        451972,
+        451972
       ],
       "telemetry_parse": [
-        149658,
-        149658,
-        149658
+        149411,
+        149411,
+        149411
       ],
       "dsp_fir_q15": [
-        360848,
-        360848,
-        360848
+        355760,
+        355760,
+        355760
       ],
       "mmio_gpio_burst": [
-        360130,
-        360130,
-        360166
+        360079,
+        360079,
+        360079
       ],
       "cold_flash_state_machine_cold": [
-        78542,
-        78542,
-        78542
+        78006,
+        78006,
+        78006
       ],
       "cold_flash_state_machine_warm": [
-        423001,
-        423001,
-        423001
+        419075,
+        419075,
+        419075
       ],
       "fnv1a_4k": [
-        492529,
-        492529,
-        492529
+        574368,
+        574368,
+        574368
       ]
     },
     "checksums_verified": true
   },
   "cpp_oz": {
     "id": "cpp_oz",
-    "label": "C++20 Clang 23 (-Oz LTO, Flash)",
+    "label": "C++20 idiomatic (-Oz LTO, Flash)",
     "lang": "cpp20",
-    "bin_bytes": 71888,
+    "expected_opt": "Oz",
+    "bin_bytes": 71856,
+    "elf_sha256": "18fc5d54120d322db3d0b4a33b2e4e170d419e4325eeda256b7f20effb43add8",
+    "bin_sha256": "6d28f82c2cb99b988adce65be4b09a65e65a68a8907085f02ea838346e0a55e3",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 688,
       ".flash.pad": 64592,
-      ".flash.text": 6280,
-      ".iram1.text": 612,
+      ".flash.text": 6248,
+      ".iram1.text": 548,
       ".dram0.data": 0,
       ".dram0.bss": 13504,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
       "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
       "requires_trap_calls": 0,
       "other_panic_calls": 0
     },
@@ -451,7 +655,7 @@
       "telemetry_parse": 286390,
       "dsp_fir_q15": 891672,
       "mmio_gpio_burst": 380144,
-      "cold_flash_state_machine_cold": 74273,
+      "cold_flash_state_machine_cold": 74293,
       "cold_flash_state_machine_warm": 482827,
       "fnv1a_4k": 655858
     },
@@ -477,9 +681,9 @@
         380144
       ],
       "cold_flash_state_machine_cold": [
-        74273,
-        74273,
-        74273
+        74293,
+        74293,
+        74293
       ],
       "cold_flash_state_machine_warm": [
         482827,
@@ -496,69 +700,148 @@
   },
   "cpp_o3_iram": {
     "id": "cpp_o3_iram",
-    "label": "C++20 Clang 23 (-O3 LTO, Manual IRAM_ATTR)",
+    "label": "C++20 idiomatic (-O3 LTO, IRAM)",
     "lang": "cpp20",
-    "bin_bytes": 69952,
+    "expected_opt": "O3_iram",
+    "bin_bytes": 69968,
+    "elf_sha256": "e1a513ca7abbba7daec1478d914450a70e69528914059196d1343a58ef280595",
+    "bin_sha256": "86f56f72ae587508e237a565ef3b92bd5e5c8ec039b30e3d3806622554016cfb",
     "sections": {
       ".flash.appdesc": 256,
       ".flash.rodata": 1456,
       ".flash.pad": 63824,
-      ".flash.text": 4340,
-      ".iram1.text": 7356,
+      ".flash.text": 4352,
+      ".iram1.text": 7176,
       ".dram0.data": 0,
       ".dram0.bss": 13504,
-      ".dram0.arena": 16384,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
       ".riscv.attributes": 99
     },
     "traps": {
       "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
       "requires_trap_calls": 0,
       "other_panic_calls": 0
     },
     "cycles_median": {
-      "crc32_slice": 495197,
-      "telemetry_parse": 156556,
-      "dsp_fir_q15": 367078,
-      "mmio_gpio_burst": 361446,
-      "cold_flash_state_machine_cold": 43642,
-      "cold_flash_state_machine_warm": 423197,
-      "fnv1a_4k": 492802
+      "crc32_slice": 495477,
+      "telemetry_parse": 154263,
+      "dsp_fir_q15": 369567,
+      "mmio_gpio_burst": 360066,
+      "cold_flash_state_machine_cold": 43622,
+      "cold_flash_state_machine_warm": 424502,
+      "fnv1a_4k": 492939
     },
     "cycles_all_runs": {
       "crc32_slice": [
-        495197,
-        495197,
-        495197
+        495477,
+        495477,
+        495477
       ],
       "telemetry_parse": [
-        156556,
-        156556,
-        156556
+        154263,
+        154263,
+        154263
       ],
       "dsp_fir_q15": [
-        367078,
-        367078,
-        367078
+        369567,
+        369567,
+        369567
       ],
       "mmio_gpio_burst": [
-        360118,
-        361446,
-        362922
+        360066,
+        360066,
+        360066
       ],
       "cold_flash_state_machine_cold": [
-        43642,
-        43642,
-        43642
+        43622,
+        43622,
+        43622
       ],
       "cold_flash_state_machine_warm": [
-        423197,
-        423197,
-        423197
+        424502,
+        424502,
+        424502
       ],
       "fnv1a_4k": [
-        492802,
-        492802,
-        492802
+        492939,
+        492939,
+        492939
+      ]
+    },
+    "checksums_verified": true
+  },
+  "cpp_o3_restrict_iram": {
+    "id": "cpp_o3_restrict_iram",
+    "label": "C++20 tuned (-O3 LTO, __restrict__, IRAM, aligned)",
+    "lang": "cpp20",
+    "expected_opt": "O3_restrict_iram",
+    "bin_bytes": 70096,
+    "elf_sha256": "b4ecdc0a41a12ae4b4a6397b9fdc745aa33ffe1c4d17bf197261725e51a5fbd7",
+    "bin_sha256": "d714a9d3cafff8d73363ffed4d52333674660941514c4c5c16d456a05d19fe17",
+    "sections": {
+      ".flash.appdesc": 256,
+      ".flash.rodata": 1456,
+      ".flash.pad": 63824,
+      ".flash.text": 4480,
+      ".iram1.text": 7204,
+      ".dram0.data": 0,
+      ".dram0.bss": 13504,
+      ".dram0.heap": 8192,
+      ".dram0.arena": 8192,
+      ".riscv.attributes": 99
+    },
+    "traps": {
+      "bounds_check_calls": 0,
+      "kernel_bounds_check_calls": 0,
+      "requires_trap_calls": 0,
+      "other_panic_calls": 0
+    },
+    "cycles_median": {
+      "crc32_slice": 453678,
+      "telemetry_parse": 153132,
+      "dsp_fir_q15": 331555,
+      "mmio_gpio_burst": 360066,
+      "cold_flash_state_machine_cold": 43469,
+      "cold_flash_state_machine_warm": 421969,
+      "fnv1a_4k": 492979
+    },
+    "cycles_all_runs": {
+      "crc32_slice": [
+        453678,
+        453678,
+        453678
+      ],
+      "telemetry_parse": [
+        153132,
+        153132,
+        153132
+      ],
+      "dsp_fir_q15": [
+        331555,
+        331555,
+        331555
+      ],
+      "mmio_gpio_burst": [
+        360066,
+        360066,
+        360066
+      ],
+      "cold_flash_state_machine_cold": [
+        43469,
+        43469,
+        43469
+      ],
+      "cold_flash_state_machine_warm": [
+        421969,
+        421969,
+        421969
+      ],
+      "fnv1a_4k": [
+        492979,
+        492979,
+        492979
       ]
     },
     "checksums_verified": true

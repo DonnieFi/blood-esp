@@ -19,24 +19,24 @@ Firmware runs bare-metal without ESP-IDF or FreeRTOS (loaded by the board's exis
 A pure-Blood GPIO + GDMA cycle using `esp_hal`. `esp_hal.Hardware` inlines down to single RV32C `sw`/`lw`/`csrr` instructions on chip, while `esp_hal.SimBus` runs the same function on Linux under `blood test`:
 
 ```blood
-pub fn sensor_cycle(pin: esp_hal.gpio.Pin, ch: esp_hal.dma.Channel) -> u32 needs { esp_hal.EspBus } {
+pub fn sensor_cycle(pin: esp_hal.gpio.Pin, ch: esp_hal.dma.Channel, desc_addr: u32) -> u32 needs { esp_hal.EspBus } {
     esp_hal.gpio.set_high(pin)
-    let tx = esp_hal.dma.start_spi_tx(ch, 0x4080_2000, 64)
+    let tx = esp_hal.dma.start_spi_tx(ch, desc_addr, 64)
     let receipt = esp_hal.dma.wait_complete(move tx)
     esp_hal.gpio.set_low(pin)
-    receipt.bytes_requested
+    if receipt.completed { receipt.bytes_requested } else { 0 }
 }
 
 pub fn main() -> u8 {
     provide { esp_hal.Hardware } {
-        let _ = sensor_cycle(8, 0)
+        let _ = sensor_cycle(8, 0, 0x4080_2000)
         0
     }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn check_zero_heap() -> u32 needs { esp_hal.EspBus } {
-    sensor_cycle(8, 0)
+    sensor_cycle(8, 0, 0x4080_2000)
 }
 
 test "zero-heap sensor cycle" {
@@ -78,7 +78,7 @@ Build, inspect, and flash an example to an ESP32-C6 (an explicit `--port` is req
 
 ## Examples
 
-- [`examples/blinky`](examples/blinky): Minimal bare-metal firmware (`1,548 B` Flash `.text`, `820 B` IRAM `.text`, `0 B` static `.data`/`.bss`) running FNV-1a and a 2,000-write MMIO toggle burst.
+- [`examples/blinky`](examples/blinky): Minimal bare-metal firmware (`900 B` Flash `.text`, `1,432 B` IRAM `.text`, `0 B` static `.data`/`.bss`) running FNV-1a and a 2,000-write MMIO toggle burst.
 - [`examples/linear_dma_sensor`](examples/linear_dma_sensor): Pure-Blood `esp_hal` GPIO, SYSTIMER, UART, and `linear` GDMA lifecycle demo with host `SimBus` tests.
 - [`examples/iram_hot_cold`](examples/iram_hot_cold): A/B comparison of XIP Flash cache-miss latency vs. automatic Hot-IRAM placement using `Cache_Invalidate_ICache_Items`.
 - [`examples/blood_liquid`](examples/blood_liquid): Interactive FLIP fluid simulation running at a 100 Hz physics target (~99–100 FPS) on a 128x64 I2C OLED (`SSD1306`/`SSD1315`) and `MMA8452Q` 3-axis accelerometer (`1,354` particles in `1x1` mode, `453` in `2x2` mode, `0` `unsafe`, `0` heap allocs, `0 B` static `.data`/`.bss`, `0` divisions and `0` traps across all 6 FLIP physics IRAM kernels).
@@ -92,22 +92,22 @@ Build, inspect, and flash an example to an ESP32-C6 (an explicit `--port` is req
 
 ## Benchmarks
 
-Comparison of Blood (`0.0.24` + `blood-esp`, sound default pipeline without experimental Compact-32), Safe `no_std` Rust (`rustc 1.99.0`, `#[forbid(unsafe_code)]` on all compute bodies, fat LTO — both baseline and idiomatic bounds-elided `opt-safe` + manual `.iram1.text`), and C++20 (`clang++ 23.1.8`, `-flto -fno-exceptions -fno-rtti` — both idiomatic and `__restrict__` + manual `.iram1.text`) on an ESP32-C6 (QFN40, rev v0.2, 160 MHz HP core, DIO 80 MHz Flash). All 11 binaries share the same `compiler/rt/` startup, PLL setup, linker script, and `CSR_PCCR_MACHINE` cycle counter, measured as the median of 3 hardware resets with bit-for-bit verified checksums. Full 11-variant tables, `-Oz` numbers, ELF hashes, and raw logs are in [`results/esp32c6-hardware-report.md`](results/esp32c6-hardware-report.md).
+Comparison of Blood (`0.0.24` + `blood-esp`, `opt -passes=default<O3>` with `optsize minsize` on cold/Oz functions), Safe `no_std` Rust (`rustc 1.99.0`, `#[forbid(unsafe_code)]` on all compute bodies, `-C lto=fat` — both baseline and bounds-elided `opt-safe` + manual `.iram1.text`), and C++20 (`clang++ 23.1.8`, `-fno-exceptions -fno-rtti`, `llvm-link` + `clang -O3` bitcode LTO — both idiomatic and `__restrict__` + manual `.iram1.text`) on an ESP32-C6 (QFN40, rev v0.2, 160 MHz HP core, DIO 80 MHz Flash). All 11 binaries share the same `compiler/rt/` startup, PLL setup, linker script, and `CSR_PCCR_MACHINE` cycle counter, measured as the median of 3 hardware resets with bit-for-bit verified checksums. Full 11-variant tables, `-Oz` numbers, ELF hashes, and raw logs are in [`results/esp32c6-hardware-report.md`](results/esp32c6-hardware-report.md).
 
 | Workload (160 MHz cycles, lower is better) | Blood `auto` (`-O3` IRAM / `-Oz` Flash) | Blood `flash` (`-O3`) | Rust Safe (`-O3`) | Rust Safe Opt (`-O3` IRAM) | C++20 (`-O3`) | C++20 Tuned (`__restrict__` IRAM) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `crc32_slice` (10x4 KB) | **450,846** | 452,970 | 493,516 | 453,650 | 451,972 | 453,678 |
-| `telemetry_parse` (20x64 frames) | 184,984 | 190,360 | 299,374 | 166,478 | **149,411** | 153,132 |
-| `dsp_fir_q15` (10x512x16 taps) | **323,506** | 327,580 | 470,768 | 325,464 | 355,760 | 331,555 |
-| `mmio_gpio_burst` (10k writes) | 360,113 | 360,226 | 360,377 | 360,127 | 360,079 | **360,066** |
-| `sm_warm` (10x128 pkts) | 429,702 | 433,648 | 436,614 | 434,339 | **419,075** | 421,969 |
-| `fnv1a_4k` (20x4 KB) | **491,900** | 493,104 | 657,304 | 575,097 | 574,368 | 492,979 |
-| **Steady-state geomean** (Blood `auto` speedup) | 1.000x | 1.009x | 1.232x | 1.012x | 1.002x | 0.971x |
-| `sm_cold` (post I-cache inv, Flash vs. IRAM) | 44,555 | 80,144 | 80,720 | 44,756 | 78,006 | **43,469** |
-| Total code / `.rodata` | 12,936 / **800 B** | 12,672 / **800 B** | 12,244 / 1,856 B | 11,324 / 1,872 B | **11,052** / 1,712 B | 11,684 / 1,712 B |
-| Kernel bounds-check calls | **0** | **0** | 26 | **0** | 0 *(unchecked)* | 0 *(unchecked)* |
+| `crc32_slice` (10x4 KB) | **450,846** | 452,970 | 493,326 | 453,686 | 452,288 | 453,857 |
+| `telemetry_parse` (20x64 frames) | 184,984 | 190,360 | 299,237 | 172,252 | **149,599** | 153,200 |
+| `dsp_fir_q15` (10x512x16 taps) | **323,506** | 327,580 | 796,402 | 325,078 | 355,658 | 331,519 |
+| `mmio_gpio_burst` (10k writes) | 360,113 | 360,226 | 360,471 | 360,164 | 360,326 | **360,022** |
+| `sm_warm` (10x128 pkts) | 429,702 | 433,648 | 437,683 | 434,365 | **419,023** | 421,917 |
+| `fnv1a_4k` (20x4 KB) | **491,900** | 493,104 | 657,257 | 575,124 | 574,335 | 492,929 |
+| **Steady-state geomean** (Blood `auto` speedup) | 1.000x | 1.010x | 1.346x | 1.018x | 1.003x | 0.971x |
+| `sm_cold` (post I-cache inv, Flash vs. IRAM) | 44,555 | 80,144 | 80,628 | 44,782 | 78,090 | **43,369** |
+| Total code / `.rodata` | 12,896 / **736 B** | 12,636 / **736 B** | 13,200 / 1,792 B | 11,752 / 1,808 B | **11,388** / 1,648 B | 12,016 / 1,648 B |
+| Kernel bounds-check calls | **0** | **0** | 40 | **0** | 0 *(unchecked)* | 0 *(unchecked)* |
 
-Across the 6 steady-state warm workloads, Blood `auto` runs 1.232x faster than baseline Safe Rust, 1.012x faster than bounds-elided Safe Rust in IRAM, and within 2.9% of hand-tuned `__restrict__` C++20 in IRAM (winning `crc32_slice`, `dsp_fir_q15`, and `fnv1a_4k`, while trailing on `telemetry_parse` where Clang coalesces unaligned loads). On `sm_cold`, automatic Hot-IRAM placement matches manual IRAM placement in Rust and C++ (~1.75–1.81x faster than Flash). Because stock Blood's `wasm32` target still carries 64-bit slice lengths, Blood kernels bound lengths with `requires len <= 0xFFFF_FFFF` and iterate with `u32` counters (avoiding the ~1.9–2.1x 64-bit induction tax on raw `u64` byte loops without unsound IR rewrites). Re-run the full suite on hardware with:
+Across the 6 steady-state warm workloads, Blood `auto` runs 1.346x faster than baseline Safe Rust, 1.018x faster than bounds-elided Safe Rust in IRAM, and within 2.9% of tuned `__restrict__` C++20 in IRAM (winning `crc32_slice`, `dsp_fir_q15`, and `fnv1a_4k`, while trailing on `telemetry_parse` and `sm_warm`). On `sm_cold`, automatic Hot-IRAM placement matches manual IRAM placement in Rust and C++ (~1.75–1.81x faster than Flash). Because stock Blood's `wasm32` target still carries 64-bit slice lengths, Blood kernels bound lengths with `requires len <= 0xFFFF_FFFF` and iterate with `u32` counters (0 inner kernel bounds checks, 3 one-time entry `requires` checks across the 10 kernels) to avoid RV32 64-bit loop overhead cleanly. Re-run the full suite on hardware with:
 
 ```sh
 bash bench/blood_bench/build.sh && bash bench/rust_bench/build.sh && bash bench/cpp_bench/build.sh

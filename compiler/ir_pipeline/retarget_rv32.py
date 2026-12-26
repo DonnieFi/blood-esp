@@ -463,12 +463,27 @@ def _narrow_function_i64_loops(header: str, body: list[str]) -> tuple[list[str],
             iv32 = f"{iv}.c32"
             next32 = f"{iv_next}.c32"
             bound_map: dict[str, str] = {}
-            trunc_inserts: list[str] = []
+            entry_truncs: list[str] = []
+            after_def_truncs: dict[int, list[str]] = {}
 
             for b in sorted(needed_trunc_bounds):
                 b32 = f"{b}.c32_{narrowed_count}"
                 bound_map[b] = b32
-                trunc_inserts.append(f"  {b32} = trunc i64 {b} to i32")
+                trunc_stmt = f"  {b32} = trunc i64 {b} to i32"
+                # Place trunc right after `b`'s definition (or after block PHIs) so SSA dominance always holds!
+                def_idx: int | None = None
+                for k, l in enumerate(lines):
+                    if l.lstrip().startswith(f"{b} = "):
+                        def_idx = k
+                        break
+                if def_idx is None:
+                    entry_truncs.append(trunc_stmt)
+                else:
+                    ins = def_idx
+                    # If `b` is a phi, advance past any contiguous phis in the same block
+                    while ins + 1 < len(lines) and "= phi " in lines[ins + 1]:
+                        ins += 1
+                    after_def_truncs.setdefault(ins, []).append(trunc_stmt)
 
             # Rewrite PHI and ADD
             phi_indent = PHI_I64_RE.match(lines[phi_idx]).group(1)  # type: ignore[union-attr]
@@ -506,13 +521,15 @@ def _narrow_function_i64_loops(header: str, body: list[str]) -> tuple[list[str],
                     if k != j:
                         lines[k] = _replace_ssa_token(lines[k], dst, repl)
 
-            # Insert trunc of bounds at top of entry block (adjusting for removals)
+            # Insert truncs at their exact SSA-dominating points (adjusting for removals)
             new_lines: list[str] = []
             for k, l in enumerate(lines):
                 if k == entry_insert_idx:
-                    new_lines.extend(trunc_inserts)
+                    new_lines.extend(entry_truncs)
                 if k not in remove_indices:
                     new_lines.append(l)
+                if k in after_def_truncs:
+                    new_lines.extend(after_def_truncs[k])
 
             lines = new_lines
             narrowed_count += 1
@@ -660,10 +677,15 @@ def retarget_blood_shard(
             has_loop = body_has_loop_backedge(body)
 
             # Only mark functions as cold+minsize+noinline when they are genuinely cold
-            # (init, main, traps, UART/printing). Keep small leaf helpers (e.g. HAL gpio.set_high,
-            # timer.cycles, HardwareLayer wrappers) freely inlineable so Hot-IRAM loops inline them
-            # down to single RV32 instructions with ZERO abstraction overhead!
-            is_small_leaf = (not has_loop) and (len(body) <= 60) and (not cold) and (not force_noinline)
+            # (init, main, traps, UART/printing). Keep small leaf helpers AND explicit `@inline`
+            # functions (`alwaysinline`/`inlinehint`) freely inlineable so Hot-IRAM loops inline
+            # them down to zero-overhead RV32 instructions without ever jumping to slow XIP Flash!
+            has_explicit_inline = ("alwaysinline" in header_attrs) or ("inlinehint" in header_attrs)
+            is_small_leaf = (
+                (((not has_loop) and (len(body) <= 60)) or has_explicit_inline)
+                and (not cold)
+                and (not force_noinline)
+            )
 
             section: str | None = None
             add_minsize = False
@@ -702,11 +724,14 @@ def retarget_blood_shard(
                 add_minsize = True
 
             # CRITICAL CROSS-TIER PROTECTION:
-            # Hot-IRAM compute kernels MUST NOT be inlined into cold .flash.text callers
-            # (which would pull hot loops out of zero-wait-state IRAM back into slow XIP Flash
-            # and apply minsize to them!).
-            if section == ".iram1.text" and is_user_shard and (has_loop or explicit_hot):
-                force_noinline = True
+            # Explicit hot entry kernels (`hot_*`/`iram_*`/`isr_*`) and non-`@inline` IRAM loops
+            # get `noinline` so cold `.flash.text` callers (like `main`) cannot pull them out of
+            # zero-wait-state IRAM into XIP Flash.
+            # Internal helpers explicitly marked `@inline` (`alwaysinline`/`inlinehint`) stay
+            # freely inlineable into their `.iram1.text` callers (zero register-spill call tax!).
+            if section == ".iram1.text" and is_user_shard:
+                if explicit_hot or (has_loop and not has_explicit_inline):
+                    force_noinline = True
 
             if is_user_shard:
                 if section == ".iram1.text":
@@ -944,6 +969,10 @@ def build_blood_esp32c6(
         "memmove",
         "memset",
         "memcmp",
+        "__udivdi3",
+        "__umoddi3",
+        "__divdi3",
+        "__moddi3",
     ])
     # LLVM 23 removed `default<Oz>` in favor of `default<O2>` + `optsize minsize` attrs
     opt_pass_level = "O2" if opt_level in ("Os", "Oz") else opt_level

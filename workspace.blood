@@ -5,6 +5,7 @@ Workspace {
         "examples/blinky"
         "examples/iram_hot_cold"
         "examples/linear_dma_sensor"
+        "examples/blood_liquid"
         "bench/blood_bench"
     ]
 }

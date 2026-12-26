@@ -1,0 +1,290 @@
+namespace blood_liquid.oled
+
+/// Pure-Blood SSD1306 / SSD1315 128×64 I2C OLED driver (zero heap, zero `unsafe`).
+///
+/// Works directly with the 0.96" NFP1315-157B 128×64 I2C OLED module (auto-detects `0x3C` / `0x3D`).
+pub const WIDTH: u32 = 128
+pub const HEIGHT: u32 = 64
+pub const FB_BYTES: u32 = 1024
+
+pub const ADDR_PRIMARY: u8 = 0x3C
+pub const ADDR_ALT: u8 = 0x3D
+
+@derive(Copy, Eq)
+pub struct Display {
+    pub addr: u8
+    pub present: bool
+}
+
+priv fn send_cmd(bus: esp_hal.i2c.Bus, addr: u8, cmd: u8) needs { esp_hal.EspBus } {
+    let _ = esp_hal.i2c.write_reg(bus, addr, 0x00, cmd)
+}
+
+/// Auto-detect OLED at `0x3C` or `0x3D` and initialize SSD1306/SSD1315 in Horizontal Addressing Mode.
+pub fn init(bus: esp_hal.i2c.Bus) -> Display needs { esp_hal.EspBus } {
+    let addr: u8 = if esp_hal.i2c.probe(bus, ADDR_PRIMARY) {
+        ADDR_PRIMARY
+    } else if esp_hal.i2c.probe(bus, ADDR_ALT) {
+        ADDR_ALT
+    } else {
+        return Display { addr: 0, present: false }
+    }
+
+    // Standard SSD1306 / SSD1315 128x64 initialization sequence (internal charge pump enabled)
+    let cmds: [u8; 25] = [
+        0xAE,             // Display OFF
+        0xD5, 0xF0,       // Max oscillator freq (~150 Hz glass refresh -> zero camera flicker!)
+        0xA8, 0x3F,       // Multiplex ratio = 64
+        0xD3, 0x00,       // Display offset = 0
+        0x40,             // Start line = 0
+        0x8D, 0x14,       // Charge pump ON (internal VCC)
+        0x20, 0x00,       // Memory addressing mode = Horizontal
+        0xA1,             // Segment remap (col 127 -> SEG0)
+        0xC8,             // COM scan direction remapped (top-to-bottom)
+        0xDA, 0x12,       // COM pins hardware config (128x64 alt)
+        0x81, 0xCF,       // Contrast = high crisp brightness
+        0xD9, 0xF1,       // Pre-charge period
+        0xDB, 0x30,       // VCOMH deselect level
+        0xA4,             // Entire display ON follows RAM
+        0xA6,             // Normal display (not inverted)
+        0xAF,             // Display ON
+    ]
+    for i in 0..25u64 {
+        send_cmd(bus, addr, cmds[i])
+    }
+    Display { addr, present: true }
+}
+
+/// Lock OLED GDDRAM address window `(c0..c1, p0..p1)` + start_line=0 + offset=0 with ACK check.
+priv fn lock_window_rect(bus: esp_hal.i2c.Bus, addr: u8, c0: u8, c1: u8, p0: u8, p1: u8) -> bool needs { esp_hal.EspBus } {
+    esp_hal.i2c.start(bus)
+    let ok = esp_hal.i2c.write_byte(bus, addr << 1)
+        && esp_hal.i2c.write_byte(bus, 0x00) // Co=0, D/C#=0 (command stream)
+        && esp_hal.i2c.write_byte(bus, 0x20) // Horizontal addressing mode
+        && esp_hal.i2c.write_byte(bus, 0x00)
+        && esp_hal.i2c.write_byte(bus, 0x21) // Column range
+        && esp_hal.i2c.write_byte(bus, c0)
+        && esp_hal.i2c.write_byte(bus, c1)
+        && esp_hal.i2c.write_byte(bus, 0x22) // Page range
+        && esp_hal.i2c.write_byte(bus, p0)
+        && esp_hal.i2c.write_byte(bus, p1)
+        && esp_hal.i2c.write_byte(bus, 0x40) // Display start line = 0
+        && esp_hal.i2c.write_byte(bus, 0xD3) // Display offset = 0
+        && esp_hal.i2c.write_byte(bus, 0x00)
+    esp_hal.i2c.stop(bus)
+    ok
+}
+
+/// Compact 8-byte GDDRAM window-address setter (column + page range only, ACK-checked).
+priv fn lock_window_fast(bus: esp_hal.i2c.Bus, addr: u8, c0: u8, c1: u8, p0: u8, p1: u8) -> bool needs { esp_hal.EspBus } {
+    esp_hal.i2c.start(bus)
+    let ok = esp_hal.i2c.write_byte(bus, addr << 1)
+        && esp_hal.i2c.write_byte(bus, 0x00) // Co=0, D/C#=0 (command stream)
+        && esp_hal.i2c.write_byte(bus, 0x21) // Column range
+        && esp_hal.i2c.write_byte(bus, c0)
+        && esp_hal.i2c.write_byte(bus, c1)
+        && esp_hal.i2c.write_byte(bus, 0x22) // Page range
+        && esp_hal.i2c.write_byte(bus, p0)
+        && esp_hal.i2c.write_byte(bus, p1)
+    esp_hal.i2c.stop(bus)
+    ok
+}
+
+/// Single-bbox dirty-delta flush: computes ONE tight `[p_min..p_max] x [c_min..c_max]` changed
+/// rectangle across all 8 pages, issues ONE window lock, and streams ONLY changed bytes inside
+/// ONE continuous unrolled IRAM `hot_write_burst` (never slower than full-screen; ~35 us when idle!).
+@overflow(wrap)
+pub fn flush_dirty(
+    cmd_bus: esp_hal.i2c.Bus,
+    data_bus: esp_hal.i2c.Bus,
+    disp: Display,
+    fb: [u8],
+    mut prev_fb: [u8],
+    force_full: bool,
+) needs { esp_hal.EspBus } requires fb.len() >= 1024 && prev_fb.len() >= 1024 {
+    if !disp.present { return }
+
+    if force_full {
+        if !lock_window_rect(cmd_bus, disp.addr, 0, 127, 0, 7) {
+            esp_hal.i2c.recover_bus(cmd_bus)
+            let _ = lock_window_rect(cmd_bus, disp.addr, 0, 127, 0, 7)
+        }
+        esp_hal.i2c.start(data_bus)
+        esp_hal.i2c.write_byte_fast(data_bus, disp.addr << 1)
+        esp_hal.i2c.write_byte_fast(data_bus, 0x40)
+        esp_hal.i2c.hot_write_burst(data_bus, fb, 0, 1024)
+        esp_hal.i2c.stop(data_bus)
+        for i in 0..1024u64 {
+            prev_fb[i] = fb[i]
+        }
+        return
+    }
+
+    // Scan all 8 pages for per-page dirty column spans [c0[p]..c1[p]]
+    let c0: [u8; 8] = [128; 8]
+    let c1: [u8; 8] = [0; 8]
+    for page in 0..8u64 {
+        let base = page << 7
+        let lo: u64 = 128
+        let hi: u64 = 0
+        for col in 0..128u64 {
+            let idx = base | col
+            let v = fb[idx]
+            if v != prev_fb[idx] {
+                prev_fb[idx] = v
+                if lo == 128 { lo = col }
+                hi = col
+            }
+        }
+        c0[page] = lo.to_u8()
+        c1[page] = hi.to_u8()
+    }
+
+    // Emit ONE contiguous dirty band per connected run of changed pages:
+    // avoids wasting 512 bytes when corner FPS ticks on page 0 while liquid sits on pages 5..7,
+    // AND avoids per-page window-lock overhead inside contiguous liquid regions!
+    let p: u64 = 0
+    while p < 8 {
+        if c0[p] > 127 {
+            p += 1
+            continue
+        }
+        let p_start = p
+        let p_end = p
+        let band_lo: u64 = c0[p].to_u64()
+        let band_hi: u64 = c1[p].to_u64()
+        p += 1
+        while p < 8 && c0[p] <= 127 {
+            let plo = c0[p].to_u64()
+            let phi = c1[p].to_u64()
+            if plo < band_lo { band_lo = plo }
+            if phi > band_hi { band_hi = phi }
+            p_end = p
+            p += 1
+        }
+        if !lock_window_fast(cmd_bus, disp.addr, band_lo.to_u8(), band_hi.to_u8(), p_start.to_u8(), p_end.to_u8()) {
+            esp_hal.i2c.recover_bus(cmd_bus)
+            let _ = lock_window_rect(cmd_bus, disp.addr, band_lo.to_u8(), band_hi.to_u8(), p_start.to_u8(), p_end.to_u8())
+        }
+        esp_hal.i2c.start(data_bus)
+        esp_hal.i2c.write_byte_fast(data_bus, disp.addr << 1)
+        esp_hal.i2c.write_byte_fast(data_bus, 0x40)
+        for pg in p_start..=p_end {
+            let base = pg << 7
+            esp_hal.i2c.hot_write_burst(data_bus, fb, base + band_lo, base + band_hi + 1)
+        }
+        esp_hal.i2c.stop(data_bus)
+    }
+}
+
+/// Clear all 1024 framebuffer bytes to black (`0x00`).
+@overflow(wrap)
+pub fn clear(mut fb: [u8]) requires fb.len() >= 1024 {
+    for i in 0..1024u64 {
+        fb[i] = 0
+    }
+}
+
+/// Set a single pixel `(x, y)` in the 128×64 page-organized framebuffer.
+@inline
+@overflow(wrap)
+pub fn set_pixel(mut fb: [u8], x: i32, y: i32) requires fb.len() >= 1024 {
+    if x < 0 || x >= 128 || y < 0 || y >= 64 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    let idx = ((yu >> 3) << 7) + xu
+    let bit: u8 = (1u32 << (yu & 7).to_u32()).to_u8()
+    if idx < 1024 {
+        fb[idx] = fb[idx] | bit
+    }
+}
+
+/// Draw a clean 1-pixel border tank frame around `(0..127, 0..63)`.
+@overflow(wrap)
+pub fn draw_tank_frame(mut fb: [u8]) requires fb.len() >= 1024 {
+    // Top & bottom edges
+    for x in 0..128u64 {
+        fb[x] = fb[x] | 0x01
+        fb[7 * 128 + x] = fb[7 * 128 + x] | 0x80
+    }
+    // Left & right edges
+    for page in 0..8u64 {
+        fb[page * 128] = 0xFF
+        fb[page * 128 + 127] = 0xFF
+    }
+}
+
+/// Draw a tiny 3×5 digit `0..9` at `(x, y)` for optional FPS overlay.
+@overflow(wrap)
+pub fn draw_digit(mut fb: [u8], x: i32, y: i32, d: u32) requires fb.len() >= 1024 {
+    let bits: u32 = match d {
+        0 => 0x7B6F, // 111 101 101 101 111
+        1 => 0x2492, // 010 010 010 010 010
+        2 => 0x73E7, // 111 001 111 100 111
+        3 => 0x739F, // 111 001 111 001 111
+        4 => 0x5BC9, // 101 101 111 001 001
+        5 => 0x79CF, // 111 100 111 001 111
+        6 => 0x79EF, // 111 100 111 101 111
+        7 => 0x7249, // 111 001 001 001 001
+        8 => 0x7BEF, // 111 101 111 101 111
+        _ => 0x7BCF, // 111 101 111 001 111
+    }
+    for row in 0..5u64 {
+        for col in 0..3u64 {
+            let shift = (14 - (row * 3 + col)).to_u32()
+            if ((bits >> shift) & 1) != 0 {
+                set_pixel(mut fb, x + col.to_i32(), y + row.to_i32())
+            }
+        }
+    }
+}
+
+/// Draw a 2- or 3-digit FPS number in the top-right corner (`0..999`).
+pub fn draw_fps(mut fb: [u8], fps: u32) requires fb.len() >= 1024 {
+    let clamped = if fps > 999 { 999 } else { fps }
+    if clamped >= 100 {
+        draw_digit(mut fb, 113, 3, clamped / 100)
+        draw_digit(mut fb, 117, 3, (clamped / 10) % 10)
+        draw_digit(mut fb, 121, 3, clamped % 10)
+    } else {
+        draw_digit(mut fb, 117, 3, clamped / 10)
+        draw_digit(mut fb, 121, 3, clamped % 10)
+    }
+}
+
+/// Draw a tiny 3×5 `1X1` or `2X2` particle-size badge in the top-left corner.
+@overflow(wrap)
+pub fn draw_size_badge(mut fb: [u8], is_1x1: bool) requires fb.len() >= 1024 {
+    let d: u32 = if is_1x1 { 1 } else { 2 }
+    draw_digit(mut fb, 3, 3, d)
+    // 3x5 'X' glyph: 101 101 010 101 101 = 0x5AD5
+    let xbits: u32 = 0x5AD5
+    for row in 0..5u64 {
+        for col in 0..3u64 {
+            let shift = (14 - (row * 3 + col)).to_u32()
+            if ((xbits >> shift) & 1) != 0 {
+                set_pixel(mut fb, 7 + col.to_i32(), 3 + row.to_i32())
+            }
+        }
+    }
+    draw_digit(mut fb, 11, 3, d)
+}
+
+/// Draw a tiny 3×5 `NO` / `SIM` indicator in the bottom-left corner when accelerometer is not connected.
+@overflow(wrap)
+pub fn draw_sim_badge(mut fb: [u8]) requires fb.len() >= 1024 {
+    // 3x5 'S' (0x79CF), 'I' (0x7497), 'M' (0x5FED)
+    let glyphs: [u32; 3] = [0x79CF, 0x7497, 0x5FED]
+    for gi in 0..3u64 {
+        let bits = glyphs[gi]
+        let gx: i32 = 3 + (gi.to_i32() * 4)
+        for row in 0..5u64 {
+            for col in 0..3u64 {
+                let shift = (14 - (row * 3 + col)).to_u32()
+                if ((bits >> shift) & 1) != 0 {
+                    set_pixel(mut fb, gx + col.to_i32(), 56 + row.to_i32())
+                }
+            }
+        }
+    }
+}

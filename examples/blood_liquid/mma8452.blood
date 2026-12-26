@@ -1,0 +1,82 @@
+namespace blood_liquid.mma8452
+
+/// NXP / Freescale MMA8452Q 12-bit 3-axis I2C Accelerometer driver (pure Blood, zero `unsafe`).
+///
+/// Supports both `0x1D` (SA0=HIGH, default on blue MMA845X / GY-45 breakouts)
+/// and `0x1C` (SA0=LOW), using strict I2C Repeated Start (`Sr`) as required by the datasheet.
+pub const ADDR_HIGH: u8 = 0x1D
+pub const ADDR_LOW: u8 = 0x1C
+pub const WHO_AM_I_REG: u8 = 0x0D
+pub const WHO_AM_I_VAL: u8 = 0x2A
+
+pub const OUT_X_MSB_REG: u8 = 0x01
+pub const XYZ_DATA_CFG_REG: u8 = 0x0E
+pub const CTRL_REG1: u8 = 0x2A
+pub const CTRL_REG2: u8 = 0x2B
+
+@derive(Copy, Eq)
+pub struct Accel {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq)
+pub struct Device {
+    pub addr: u8
+    pub present: bool
+}
+
+/// Auto-detect MMA8452Q at 0x1D or 0x1C, verify `WHO_AM_I == 0x2A`, and configure
+/// ±4g range (captures hard bottle shakes without clipping; 512 counts = 1.0g), 200 Hz high-res.
+pub fn init(bus: esp_hal.i2c.Bus) -> Device needs { esp_hal.EspBus } {
+    let addr = detect_addr(bus)
+    if addr == 0 {
+        return Device { addr: 0, present: false }
+    }
+    // Put into Standby mode (ACTIVE = 0) before modifying config registers
+    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x00)
+    // High-resolution oversampling mode (MODS = 10 -> 0x02)
+    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG2, 0x02)
+    // ±4g full-scale range (FS = 01 -> 512 counts/g in 12-bit mode; captures energetic shakes!)
+    let _ = esp_hal.i2c.write_reg(bus, addr, XYZ_DATA_CFG_REG, 0x01)
+    // 200 Hz data rate (DR = 010 -> 0x10), normal noise, ACTIVE = 1 -> 0x11
+    let _ = esp_hal.i2c.write_reg(bus, addr, CTRL_REG1, 0x11)
+    Device { addr, present: true }
+}
+
+priv fn detect_addr(bus: esp_hal.i2c.Bus) -> u8 needs { esp_hal.EspBus } {
+    if esp_hal.i2c.read_reg_rs(bus, ADDR_HIGH, WHO_AM_I_REG) is .Some(id) {
+        if id == WHO_AM_I_VAL { return ADDR_HIGH }
+    }
+    if esp_hal.i2c.read_reg_rs(bus, ADDR_LOW, WHO_AM_I_REG) is .Some(id) {
+        if id == WHO_AM_I_VAL { return ADDR_LOW }
+    }
+    0
+}
+
+/// Decode a signed 12-bit left-justified MMA8452Q axis pair `(msb, lsb)` into `[-2048, +2047]`.
+@inline
+@overflow(wrap)
+pub fn decode_12bit(msb: u8, lsb: u8) -> i32 {
+    let raw16: u32 = (msb.to_u32() << 8) | lsb.to_u32()
+    // Sign-extend bit 15 to 32-bit signed int, then arithmetic shift right by 4
+    let signed32: i32 = (raw16 << 16).to_i32() >> 16
+    signed32 >> 4
+}
+
+/// Read signed 12-bit `(x, y, z)` acceleration (`~1024 = 1.0 g` in ±2g mode).
+pub fn read_accel(bus: esp_hal.i2c.Bus, dev: Device) -> Option<Accel> needs { esp_hal.EspBus } {
+    if !dev.present {
+        return .None
+    }
+    let raw: [u8; 6] = [0; 6]
+    if !esp_hal.i2c.read_regs_rs(bus, dev.addr, OUT_X_MSB_REG, mut raw) {
+        return .None
+    }
+    .Some(Accel {
+        x: decode_12bit(raw[0], raw[1]),
+        y: decode_12bit(raw[2], raw[3]),
+        z: decode_12bit(raw[4], raw[5]),
+    })
+}

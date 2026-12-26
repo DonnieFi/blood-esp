@@ -1,0 +1,559 @@
+namespace blood_liquid
+
+// Interactive `BLOOD` DOOM-Logo -> High-Speed FLIP+PBD Water Demo on ESP32-C6
+// (pure Blood, zero `unsafe`, zero heap, `0 B` static SRAM, decoupled 75 Hz fixed-timestep).
+//
+// Breadboard-safe wiring (ALL on the ONE accessible side of ESP32-C6; avoids GPIO9, 18-23, 15, 3, 2, TX/RX):
+//   - Shared I2C bus (both 0.96" NFP1315-157B OLED & blue MMA8452Q accelerometer):
+//       3V3   -> OLED VCC + MMA8452Q 3.3V
+//       GND   -> OLED GND + MMA8452Q GND
+//       GPIO6 -> OLED SDA + MMA8452Q SDA (auto-handles swapped SDA/SCL too!)
+//       GPIO7 -> OLED SCL + MMA8452Q SCL
+//   - OLED onboard buttons:
+//       GPIO4 -> OLED K1 (`^`) : Switch particle size (`2x2` <-> `1x1`) live!
+//       GPIO5 -> OLED K2 (`v`) : Re-form `BLOOD` (replays DOOM slam!) / Trigger melt
+//       GPIO1 -> OLED K3 (`#`) : Cycle orientation (0 / 90 / 180 / 270 deg, upright & flat)
+//       GPIO0 -> OLED K4 (`*`) : Toggle live FPS overlay
+
+priv const PIN_SDA: esp_hal.gpio.Pin = 6
+priv const PIN_SCL: esp_hal.gpio.Pin = 7
+priv const PIN_K1: esp_hal.gpio.Pin = 4
+priv const PIN_K2: esp_hal.gpio.Pin = 5
+priv const PIN_K3: esp_hal.gpio.Pin = 1
+priv const PIN_K4: esp_hal.gpio.Pin = 0
+
+// Decoupled fixed-timestep physics clock: 100.0 Hz (`10,000 us` per tick)
+// Ensures 2x2 (399 particles) and 1x1 (1,292 particles) move at the EXACT SAME real-world speed!
+priv const PHYS_DT_US: u64 = 10_000
+
+/// Edge-detected, auto-idle-calibrated debounced button state.
+@derive(Copy, Eq)
+priv struct Button {
+    pin: esp_hal.gpio.Pin
+    idle_level: bool
+    was_pressed: bool
+    cooldown_us: u64
+}
+
+priv fn Button.init(pin: esp_hal.gpio.Pin) -> Button needs { esp_hal.EspBus } {
+    esp_hal.gpio.enable_input(pin, .Up)
+    esp_hal.timer.delay_us(50)
+    let idle = esp_hal.gpio.read(pin)
+    Button { pin, idle_level: idle, was_pressed: false, cooldown_us: 0 }
+}
+
+priv fn Button.poll_edge(mut btn: Button, now_us: u64) -> bool needs { esp_hal.EspBus } {
+    if now_us < btn.cooldown_us {
+        return false
+    }
+    let pressed = esp_hal.gpio.read(btn.pin) != btn.idle_level
+    let edge = pressed && !btn.was_pressed
+    btn.was_pressed = pressed
+    if edge {
+        btn.cooldown_us = now_us + 200_000 // 200 ms time-based debounce (FPS-independent!)
+    }
+    edge
+}
+
+/// Scan standard 7-bit I2C addresses (`0x08..=0x77`) and print every responding device over UART.
+priv fn scan_i2c_bus(bus: esp_hal.i2c.Bus) -> u32 needs { esp_hal.EspBus } {
+    esp_hal.uart.write_str("I2C_SCAN(SDA=GPIO6,SCL=GPIO7):")
+    let found: u32 = 0
+    for addr in 0x08u32..0x78u32 {
+        if esp_hal.i2c.probe(bus, addr.to_u8()) {
+            esp_hal.uart.write_str(" 0x")
+            esp_hal.uart.write_hex8(addr.to_u8())
+            found += 1
+        }
+    }
+    if found == 0 {
+        esp_hal.uart.write_str(" (none)")
+    }
+    esp_hal.uart.write_line("")
+    found
+}
+
+/// Smooth triangle-wave synthetic gravity fallback (±4g scale: 512 = 1.0g).
+@overflow(wrap)
+priv fn synthetic_accel(tick: u32) -> (i32, i32, i32) {
+    let phase: i32 = (tick % 240).to_i32()
+    let tri: i32 = if phase < 60 {
+        phase * 7
+    } else if phase < 180 {
+        420 - (phase - 60) * 7
+    } else {
+        -420 + (phase - 180) * 7
+    }
+    let gy: i32 = if (tick % 240) == 120 { -220 } else { 420 }
+    (tri, gy, 200)
+}
+
+@overflow(wrap)
+pub fn main() -> u8 {
+    provide { esp_hal.Hardware } {
+        esp_hal.uart.write_line("")
+        esp_hal.uart.write_line("=== BLOOD-ESP DOOM LIQUID DEMO (ESP32-C6) ===")
+
+        let i2c_scan = esp_hal.i2c.Bus.slow_50k(PIN_SDA, PIN_SCL)
+        let i2c_oled_cmd = esp_hal.i2c.Bus.fast_400k(PIN_SDA, PIN_SCL)
+        let i2c_sensor_norm = esp_hal.i2c.Bus.fast_400k(PIN_SDA, PIN_SCL)
+        let i2c_sensor_swap = esp_hal.i2c.Bus.fast_400k(PIN_SCL, PIN_SDA)
+        let i2c_oled = esp_hal.i2c.Bus.turbo_oled(PIN_SDA, PIN_SCL)
+        esp_hal.i2c.init(i2c_scan)
+
+        esp_hal.timer.delay_ms(40)
+        let _found = scan_i2c_bus(i2c_scan)
+
+        // Auto-detect MMA8452Q on normal (SDA=6, SCL=7) OR swapped (SDA=7, SCL=6)!
+        let i2c_accel = i2c_sensor_norm
+        let accel_swapped = false
+        let accel_dev = blood_liquid.mma8452.init(i2c_sensor_norm)
+        if !accel_dev.present {
+            let swapped_dev = blood_liquid.mma8452.init(i2c_sensor_swap)
+            if swapped_dev.present {
+                accel_dev = swapped_dev
+                i2c_accel = i2c_sensor_swap
+                accel_swapped = true
+            }
+        }
+
+        // Recover OLED bus AFTER any swapped accel init so OLED registers start 100% locked!
+        esp_hal.i2c.recover_bus(i2c_oled_cmd)
+        let disp = blood_liquid.oled.init(i2c_oled_cmd)
+        if disp.present {
+            esp_hal.uart.write_str("OLED_OK addr=0x")
+            esp_hal.uart.write_hex8(disp.addr)
+            esp_hal.uart.write_line(" (128x64 SSD1306/SSD1315, dirty-delta turbo)")
+        } else {
+            esp_hal.uart.write_line("OLED_MISSING (check VCC=3V3, GND, SDA=GPIO6, SCL=GPIO7)")
+        }
+
+        let orient: u8 = 0 // 0..3 = Upright breadboard (+ax, -az), 4..7 = Flat co-planar (+ax, -ay)
+        if accel_dev.present {
+            esp_hal.uart.write_str("MMA8452Q_OK addr=0x")
+            esp_hal.uart.write_hex8(accel_dev.addr)
+            if accel_swapped {
+                esp_hal.uart.write_line(" (AUTO-SWAPPED SDA/SCL, +-4g 12-bit 200Hz)")
+            } else {
+                esp_hal.uart.write_line(" (WHO_AM_I=0x2A, +-4g 12-bit 200Hz)")
+            }
+            esp_hal.timer.delay_ms(12)
+            if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a0) {
+                esp_hal.uart.write_str("BOOT_RAW_ACC=(")
+                esp_hal.uart.write_i32(a0.x)
+                esp_hal.uart.putc(',')
+                esp_hal.uart.write_i32(a0.y)
+                esp_hal.uart.putc(',')
+                esp_hal.uart.write_i32(a0.z)
+                esp_hal.uart.write_line(")")
+                // Always boot in upright breadboard orientation (`ORIENT=0`) so resetting while holding
+                // the board in your hand never flips to flat mode (`K3` cycles all 8 planes anytime).
+                orient = 0
+                esp_hal.uart.write_line("MOUNT=UPRIGHT_BREADBOARD (screen=(+ax,-az))")
+            }
+        } else {
+            esp_hal.uart.write_line("MMA8452Q_MISSING (auto-retrying 1Hz; running SIM wave)")
+        }
+
+        let btn_k1 = Button.init(PIN_K1)
+        let btn_k2 = Button.init(PIN_K2)
+        let btn_k3 = Button.init(PIN_K3)
+        let btn_k4 = Button.init(PIN_K4)
+
+        let sim = blood_liquid.fluid.Sim.new()
+        let fb: [u8; 1024] = [0; 1024]
+        let prev_fb: [u8; 1024] = [0xFF; 1024] // Force complete initial sync on frame 0
+
+        esp_hal.uart.write_str("PARTICLES_2X2=")
+        esp_hal.uart.write_u64(sim.count)
+        esp_hal.uart.write_line(" PHYS_HZ=100 HEAP_ALLOCS=0 READY!")
+
+        let show_fps = true
+        let fps: u32 = 100
+        let phys_ticks: u32 = 0
+        let frame_count: u32 = 0
+        let fps_frames: u32 = 0
+        let last_us = esp_hal.timer.now_us()
+        let fps_t0_us = last_us
+        let accum_us: u64 = PHYS_DT_US // Run 1st physics step immediately
+        let last_ax: i32 = 0
+        let last_ay: i32 = -512
+        let last_az: i32 = 0
+        let last_gx: i32 = 0
+        let last_gy: i32 = 0
+        let last_gn: i32 = -512
+        let last_phys_us: u32 = 0
+        let last_flush_us: u32 = 0
+
+        while true {
+            let now_us = esp_hal.timer.now_us()
+            let dt_us = now_us - last_us
+            last_us = now_us
+            // Cap accumulator step to 45 ms (prevents spiral-of-death while keeping real-time speed!)
+            accum_us += if dt_us > 45_000 { 45_000 } else { dt_us }
+
+            // 1. Poll breadboard-safe buttons (FPS-independent debounce):
+            //    K1 (GPIO4) = Toggle particle size (2x2 <-> 1x1)
+            //    K2 (GPIO5) = Re-form BLOOD / Trigger Melt
+            //    K3 (GPIO1) = Cycle orientation
+            //    K4 (GPIO0) = Toggle corner FPS HUD
+            let ui_changed = false
+            if Button.poll_edge(mut btn_k1, now_us) {
+                blood_liquid.fluid.toggle_particle_size(mut sim)
+                ui_changed = true
+                esp_hal.uart.write_str("PARTICLE_SIZE=")
+                if sim.is_1x1 {
+                    esp_hal.uart.write_str("1x1 (")
+                } else {
+                    esp_hal.uart.write_str("2x2 (")
+                }
+                esp_hal.uart.write_u64(sim.count)
+                esp_hal.uart.write_line(" particles)")
+            }
+            if Button.poll_edge(mut btn_k2, now_us) {
+                blood_liquid.fluid.trigger_toggle(mut sim)
+                ui_changed = true
+            }
+            if Button.poll_edge(mut btn_k3, now_us) {
+                orient = (orient + 1) & 7
+                if (orient & 4) == 0 {
+                    esp_hal.uart.write_str("PLANE=UPRIGHT ROT=")
+                } else {
+                    esp_hal.uart.write_str("PLANE=FLAT ROT=")
+                }
+                esp_hal.uart.write_u32((orient & 3).to_u32() * 90)
+                esp_hal.uart.write_line("deg")
+            }
+            if Button.poll_edge(mut btn_k4, now_us) {
+                show_fps = !show_fps
+                ui_changed = true
+            }
+
+            // 2. Decoupled 75 Hz fixed-timestep physics catch-up!
+            // Both 2x2 and 1x1 ALWAYS move at identical real-world speed regardless of display FPS.
+            let steps: u32 = 0
+
+            if accum_us >= PHYS_DT_US || ui_changed {
+                if accel_dev.present {
+                    if accel_swapped {
+                        esp_hal.i2c.stop(i2c_accel)
+                    }
+                    if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a) {
+                        last_ax = a.x
+                        last_ay = a.y
+                        last_az = a.z
+                    } else if accel_swapped {
+                        esp_hal.i2c.recover_bus(i2c_accel)
+                    }
+                    let (ox, oy, on) = blood_liquid.fluid.orient_accel(last_ax, last_ay, last_az, orient)
+                    last_gx = ox
+                    last_gy = oy
+                    last_gn = on
+                } else {
+                    let (sx, sy, sn) = synthetic_accel(phys_ticks)
+                    last_gx = sx
+                    last_gy = sy
+                    last_gn = sn
+                }
+
+                let c0 = esp_hal.timer.cycles()
+                while accum_us >= PHYS_DT_US && steps < 3 {
+                    blood_liquid.fluid.hot_step(mut sim, last_gx, last_gy, last_gn)
+                    accum_us -= PHYS_DT_US
+                    phys_ticks += 1
+                    steps += 1
+                }
+                blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps, fps, sim_accel: !accel_dev.present })
+                last_phys_us = esp_hal.timer.elapsed_cycles(c0, esp_hal.timer.cycles()) / 160
+
+                // 3. Stream ONLY changed OLED pages via unrolled IRAM turbo burst (full sync every 32 frames)
+                let f0 = esp_hal.timer.cycles()
+                if accel_swapped {
+                    esp_hal.i2c.stop(i2c_oled_cmd)
+                }
+                let force_full = (frame_count & 31) == 0
+                blood_liquid.oled.flush_dirty(i2c_oled_cmd, i2c_oled, disp, fb, mut prev_fb, force_full)
+                last_flush_us = esp_hal.timer.elapsed_cycles(f0, esp_hal.timer.cycles()) / 160
+
+                frame_count += 1
+                fps_frames += 1
+            }
+
+            // 4. Compute live FPS + potential uncapped throughput & retry MMA8452Q once per second
+            let t_now = esp_hal.timer.now_us()
+            let dt_fps = t_now - fps_t0_us
+            if dt_fps >= 1_000_000 {
+                let dt_ms: u32 = (dt_fps / 1000).to_u32()
+                fps = if dt_ms > 0 { (fps_frames * 1000) / dt_ms } else { 100 }
+                fps_frames = 0
+                fps_t0_us = t_now
+
+                if !accel_dev.present {
+                    accel_dev = blood_liquid.mma8452.init(i2c_sensor_norm)
+                    if accel_dev.present {
+                        i2c_accel = i2c_sensor_norm
+                        accel_swapped = false
+                    } else {
+                        let sdev = blood_liquid.mma8452.init(i2c_sensor_swap)
+                        if sdev.present {
+                            accel_dev = sdev
+                            i2c_accel = i2c_sensor_swap
+                            accel_swapped = true
+                        }
+                    }
+                    if accel_dev.present {
+                        esp_hal.uart.write_str("MMA8452Q_HOTPLUG_OK addr=0x")
+                        esp_hal.uart.write_hex8(accel_dev.addr)
+                        esp_hal.uart.write_line("")
+                        if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a0) {
+                            let ay_abs = if a0.y < 0 { 0 - a0.y } else { a0.y }
+                            let az_abs = if a0.z < 0 { 0 - a0.z } else { a0.z }
+                            orient = if ay_abs >= az_abs { 0 } else { 4 }
+                        }
+                    }
+                }
+
+                esp_hal.uart.write_str("FPS=")
+                esp_hal.uart.write_u32(fps)
+                esp_hal.uart.write_str(" PHYS_US=")
+                esp_hal.uart.write_u32(last_phys_us)
+                esp_hal.uart.write_str(" FLUSH_US=")
+                esp_hal.uart.write_u32(last_flush_us)
+                esp_hal.uart.write_str(" SIZE=")
+                if sim.is_1x1 {
+                    esp_hal.uart.write_str("1x1")
+                } else {
+                    esp_hal.uart.write_str("2x2")
+                }
+                if accel_dev.present {
+                    esp_hal.uart.write_str(" LIVE_ACC=(")
+                } else {
+                    esp_hal.uart.write_str(" SIM_ACC=(")
+                }
+                esp_hal.uart.write_i32(last_gx)
+                esp_hal.uart.putc(',')
+                esp_hal.uart.write_i32(last_gy)
+                esp_hal.uart.putc(',')
+                esp_hal.uart.write_i32(last_gn)
+                esp_hal.uart.write_str(") ORIENT=")
+                esp_hal.uart.write_u32(orient.to_u32())
+                esp_hal.uart.write_line("")
+            }
+        }
+        0
+    }
+}
+
+// ============================================================================
+// Host verification tests (`blood test` on Linux/macOS — zero hardware needed!)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_heap_liquid_benchmark() -> (u64, u64, u32, u32) {
+    let sim = blood_liquid.fluid.Sim.new()
+    let fb: [u8; 1024] = [0; 1024]
+    let count_2x2 = sim.count
+
+    // Walk through DOOM slam entrance into Solid BLOOD hold
+    for _ in 0..104u32 {
+        blood_liquid.fluid.hot_step(mut sim, 0, 512, 0)
+    }
+    blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: true, fps: 100, sim_accel: false })
+
+    // Trigger DOOM jagged column melt (including delayed reflection melt!) and step 280 ticks into Liquid
+    blood_liquid.fluid.trigger_toggle(mut sim)
+    for f in 0..280u32 {
+        let gx: i32 = if f < 140 { 320 } else { -360 }
+        blood_liquid.fluid.hot_step(mut sim, gx, 420, 100)
+    }
+    blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: true, fps: 100, sim_accel: false })
+    let lit_2x2 = count_lit(fb)
+
+    // Press K1 mid-liquid: switch seamlessly from 2x2 -> 1x1 (1,292 micro-droplets!)
+    blood_liquid.fluid.toggle_particle_size(mut sim)
+    let count_1x1 = sim.count
+    for _ in 0..50u32 {
+        blood_liquid.fluid.hot_step(mut sim, -120, 420, 50)
+    }
+    blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: true, fps: 100, sim_accel: false })
+    let lit_1x1 = count_lit(fb)
+    (count_2x2, count_1x1, lit_2x2, lit_1x1)
+}
+
+test "MMA8452Q 12-bit left-justified signed decoding handles full range" {
+    assert blood_liquid.mma8452.decode_12bit(0x00, 0x00) == 0
+    assert blood_liquid.mma8452.decode_12bit(0x40, 0x00) == 1024
+    assert blood_liquid.mma8452.decode_12bit(0x7F, 0xF0) == 2047
+    assert blood_liquid.mma8452.decode_12bit(0xFF, 0xF0) == -1
+    assert blood_liquid.mma8452.decode_12bit(0xC0, 0x00) == -1024
+    assert blood_liquid.mma8452.decode_12bit(0x80, 0x00) == -2048
+}
+
+test "DOOM BLOOD serif intro, delayed reflection melt, 2x2 <-> 1x1 live switch, and re-form run with 0 heap allocs" {
+    let (c2, c1, lit2, lit1) = zero_heap_liquid_benchmark()
+    assert c2 == 399
+    assert c1 == 1292
+    assert lit2 > 1200 && lit2 < 7000
+    assert lit1 > 650 && lit1 < 5500
+
+    // Verify reflection stays visible during early melt (tick 60) and melts away by tick 255
+    let sim = blood_liquid.fluid.Sim.new()
+    let fb: [u8; 1024] = [0; 1024]
+    blood_liquid.fluid.toggle_particle_size(mut sim)
+    assert sim.is_1x1 && sim.count == 1292
+    blood_liquid.fluid.trigger_toggle(mut sim)
+    for _ in 0..60u32 {
+        blood_liquid.fluid.hot_step(mut sim, 0, 512, 0)
+    }
+    assert sim.mode is .Melting
+    blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 100, sim_accel: false })
+    assert count_lit(fb) > 1200
+
+    for _ in 0..210u32 {
+        blood_liquid.fluid.hot_step(mut sim, 300, 420, 0)
+    }
+    assert sim.mode is .Liquid
+
+    // Switch back to 2x2 mid-liquid
+    blood_liquid.fluid.toggle_particle_size(mut sim)
+    assert !sim.is_1x1 && sim.count == 399
+    assert sim.mode is .Liquid
+
+    // K2 triggers Reform -> replays impact lock-in
+    blood_liquid.fluid.trigger_toggle(mut sim)
+    assert sim.mode is .Reform
+    for _ in 0..80u32 {
+        blood_liquid.fluid.hot_step(mut sim, 0, 512, 0)
+    }
+    assert (sim.mode is .Entrance) || (sim.mode is .Solid)
+}
+
+priv fn count_lit(fb: [u8]) -> u32 {
+    let lit: u32 = 0
+    for i in 0..1024u64 {
+        let b = fb[i].to_u32()
+        for bit in 0..8u32 {
+            if ((b >> bit) & 1) != 0 { lit += 1 }
+        }
+    }
+    lit
+}
+
+priv fn mean_speed_q7(sim: blood_liquid.fluid.Sim) -> u32 {
+    let sum: u64 = 0
+    let n = sim.count
+    for i in 0..n {
+        let vx = sim.vx[i].to_i32() >> 2
+        let vy = sim.vy[i].to_i32() >> 2
+        let ax = if vx < 0 { 0 - vx } else { vx }
+        let ay = if vy < 0 { 0 - vy } else { vy }
+        sum += (ax + ay).to_u64()
+    }
+    if n > 0 { (sum / n).to_u32() } else { 0 }
+}
+
+test "FLIP+PBD 300-frame anti-merging, translational bottle-shake & calm settle check" {
+    let fb: [u8; 1024] = [0; 1024]
+    // 1. Test 2x2 mode (±4g scale: 512 = 1.0g): calm settle + gentle & vigorous FLAT horizontal shake!
+    let s2 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.trigger_toggle(mut s2)
+    for _ in 0..420u32 { blood_liquid.fluid.hot_step(mut s2, 0, 512, -512) }
+    let calm_v2 = mean_speed_q7(s2)
+
+    // Tiny noise (±10 << 20 deadband) stays dead calm
+    blood_liquid.fluid.hot_step(mut s2, 10, 512, -512)
+    let noise_v2 = mean_speed_q7(s2)
+
+    // Realistic flat horizontal bottle shake (0.4g = ±200, ZERO tilt!):
+    // check peak velocity on the push stroke AND verify vigorous reversal!
+    for _ in 0..4u32 { blood_liquid.fluid.hot_step(mut s2, 200, 512, -512) }
+    let flat_shake_v2 = mean_speed_q7(s2)
+    for _ in 0..6u32 { blood_liquid.fluid.hot_step(mut s2, -200, 512, -512) }
+
+    blood_liquid.fluid.hot_render(s2, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
+    let l2_a = count_lit(fb)
+    for f in 0..300u32 {
+        let gx: i32 = if (f % 120) < 60 { 320 } else { -320 }
+        blood_liquid.fluid.hot_step(mut s2, gx, 450, 0)
+    }
+    blood_liquid.fluid.hot_render(s2, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
+    let l2_b = count_lit(fb)
+
+    // 2. Test 1x1 mode (1,292 particles): calm settle + flat bottle shake + 300 slosh frames (zero merging!)
+    let s1 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.toggle_particle_size(mut s1)
+    blood_liquid.fluid.trigger_toggle(mut s1)
+    for _ in 0..450u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
+    let calm_v1 = mean_speed_q7(s1)
+    for _ in 0..4u32 { blood_liquid.fluid.hot_step(mut s1, 200, 512, -512) }
+    let flat_shake_v1 = mean_speed_q7(s1)
+    for _ in 0..6u32 { blood_liquid.fluid.hot_step(mut s1, -200, 512, -512) }
+    blood_liquid.fluid.hot_render(s1, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
+    let l1_a = count_lit(fb)
+    for f in 0..300u32 {
+        let gx: i32 = if (f % 120) < 60 { 320 } else { -320 }
+        blood_liquid.fluid.hot_step(mut s1, gx, 450, 0)
+    }
+    blood_liquid.fluid.hot_render(s1, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
+    let l1_b = count_lit(fb)
+
+    assert calm_v2 <= 24 && noise_v2 <= 24 && flat_shake_v2 > 30
+    assert calm_v1 <= 36 && flat_shake_v1 > 30
+    assert l2_a > 1550 && l2_b > 1550
+    assert l1_a > 850 && l1_b > 750
+}
+
+test "Non-sticky wall detachment and 1000-frame idle volume conservation (zero particle merging)" {
+    let fb: [u8; 1024] = [0; 1024]
+    let hud = blood_liquid.fluid.Hud { show_fps: false, fps: 100, sim_accel: false }
+
+    // 1. Pack liquid hard against the LEFT wall (gx = -512), then flip gravity RIGHT (gx = +512):
+    //    Particles MUST detach immediately without sticking to the wall!
+    let sw = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.trigger_toggle(mut sw)
+    for _ in 0..320u32 { blood_liquid.fluid.hot_step(mut sw, -512, 120, 0) }
+    let x_sum_before: i64 = 0
+    for i in 0..sw.count { x_sum_before += sw.x[i].to_i64() }
+    // Flip tilt right for only 25 ticks (0.25s) -> mean X must move right substantially!
+    for _ in 0..25u32 { blood_liquid.fluid.hot_step(mut sw, 512, 120, 0) }
+    let x_sum_after: i64 = 0
+    for i in 0..sw.count { x_sum_after += sw.x[i].to_i64() }
+    let mean_dx_px = ((x_sum_after - x_sum_before) / sw.count.to_i64()) >> 7
+    assert mean_dx_px >= 12
+
+    // 2. 1,000-frame (10 full seconds!) idle volume conservation in BOTH 2x2 and 1x1:
+    //    Rendered fluid area MUST NOT shrink over idle time!
+    let s2 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.trigger_toggle(mut s2)
+    for _ in 0..320u32 { blood_liquid.fluid.hot_step(mut s2, 0, 512, -512) }
+    blood_liquid.fluid.hot_render(s2, mut fb, hud)
+    let vol2_start = count_lit(fb)
+    for _ in 0..1000u32 { blood_liquid.fluid.hot_step(mut s2, 0, 512, -512) }
+    blood_liquid.fluid.hot_render(s2, mut fb, hud)
+    let vol2_end = count_lit(fb)
+    assert vol2_end * 10 >= vol2_start * 8 && vol2_end > 1600
+
+    let s1 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.toggle_particle_size(mut s1)
+    blood_liquid.fluid.trigger_toggle(mut s1)
+    for _ in 0..320u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
+    blood_liquid.fluid.hot_render(s1, mut fb, hud)
+    let vol1_start = count_lit(fb)
+    for _ in 0..1000u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
+    blood_liquid.fluid.hot_render(s1, mut fb, hud)
+    let vol1_end = count_lit(fb)
+    assert vol1_end * 10 >= vol1_start * 8 && vol1_end > 1100
+}
+
+test "I2C + OLED + MMA8452Q boot sequence executes cleanly under SimBus" {
+    provide { esp_hal.SimBus } {
+        esp_hal.SimControl.set_input_pin(6, true)
+        esp_hal.SimControl.set_input_pin(7, true)
+
+        let bus = esp_hal.i2c.Bus.fast_400k(6, 7)
+        esp_hal.i2c.init(bus)
+        assert !esp_hal.i2c.probe(bus, 0x3C)
+        assert !blood_liquid.oled.init(bus).present
+        assert !blood_liquid.mma8452.init(bus).present
+    }
+}

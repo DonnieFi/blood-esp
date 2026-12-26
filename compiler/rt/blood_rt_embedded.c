@@ -321,3 +321,52 @@ ESP_FLASH_ATTR void *memchr(const void *s, int c, size_t n) {
     }
     return (void *)0;
 }
+
+/* ============================================================================
+ * Minimal RV32 64-bit Software Division Helpers (Cold Flash, DCE'd if unused)
+ * ============================================================================ */
+
+ESP_FLASH_ATTR static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_out) {
+    if (d == 0u) {
+        if (rem_out) *rem_out = 0u;
+        return 0u;
+    }
+    uint64_t q = 0u;
+    uint64_t r = 0u;
+    for (int i = 63; i >= 0; --i) {
+        r = (r << 1) | ((n >> i) & 1u);
+        if (r >= d) {
+            r -= d;
+            q |= (1ull << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+ESP_FLASH_ATTR uint64_t __udivdi3(uint64_t n, uint64_t d) {
+    return udivmod64(n, d, (uint64_t *)0);
+}
+
+ESP_FLASH_ATTR uint64_t __umoddi3(uint64_t n, uint64_t d) {
+    uint64_t r = 0u;
+    (void)udivmod64(n, d, &r);
+    return r;
+}
+
+ESP_FLASH_ATTR int64_t __divdi3(int64_t n, int64_t d) {
+    int neg = ((n < 0) ^ (d < 0));
+    uint64_t un = (n < 0) ? (0ull - (uint64_t)n) : (uint64_t)n;
+    uint64_t ud = (d < 0) ? (0ull - (uint64_t)d) : (uint64_t)d;
+    uint64_t q = udivmod64(un, ud, (uint64_t *)0);
+    return neg ? (int64_t)(0ull - q) : (int64_t)q;
+}
+
+ESP_FLASH_ATTR int64_t __moddi3(int64_t n, int64_t d) {
+    int neg = (n < 0);
+    uint64_t un = (n < 0) ? (0ull - (uint64_t)n) : (uint64_t)n;
+    uint64_t ud = (d < 0) ? (0ull - (uint64_t)d) : (uint64_t)d;
+    uint64_t r = 0u;
+    (void)udivmod64(un, ud, &r);
+    return neg ? (int64_t)(0ull - r) : (int64_t)r;
+}

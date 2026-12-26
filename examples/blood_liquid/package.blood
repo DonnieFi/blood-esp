@@ -1,0 +1,9 @@
+Package {
+    name: "blood_liquid"
+    version: "0.1.0"
+    entry: "blood_liquid.main"
+    caps: []
+    deps: [
+        Dep { name: "esp_hal", source: .Path { path: "../../hal/esp_hal" }, allow_ffi: true }
+    ]
+}

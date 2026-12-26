@@ -46,6 +46,13 @@ priv fn zero_alloc_spi_transfer() -> u8 needs { esp_hal.EspBus } {
     esp_hal.spi.transfer_byte(0x9F)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_i2c_probe() -> bool needs { esp_hal.EspBus } {
+    let bus = esp_hal.i2c.Bus.fast_400k(6, 7)
+    esp_hal.i2c.init(bus)
+    esp_hal.i2c.probe(bus, 0x3C)
+}
+
 test "GPIO atomic W1TS/W1TC/toggle/input semantics under SimBus" {
     provide { esp_hal.SimBus } {
         // Pin 8 output (ESP32-C6 onboard RGB/LED pin)
@@ -215,6 +222,8 @@ test "GPSPI2 master init, polled word/byte transfers, and DMA TX handoff" {
 test "hot paths execute with strictly zero heap allocations (@budget(max_heap_allocs: 0))" {
     provide { esp_hal.SimBus } {
         esp_hal.SimControl.set_spi_loopback_rx(0x42)
+        esp_hal.SimControl.set_input_pin(6, true)
+        esp_hal.SimControl.set_input_pin(7, true)
         assert zero_alloc_gpio_blink()
         zero_alloc_uart_format()
         let (us, _) = zero_alloc_systimer_and_cycles()
@@ -222,5 +231,9 @@ test "hot paths execute with strictly zero heap allocations (@budget(max_heap_al
         let r = zero_alloc_dma_roundtrip()
         assert r.completed
         assert zero_alloc_spi_transfer() == 0x42
+        assert !zero_alloc_i2c_probe()
+        // Verify open-drain I2C released both pins and kept output latch LOW
+        assert (esp_hal.SimControl.gpio_enable() & ((1u32 << 6) | (1u32 << 7))) == 0
+        assert (esp_hal.SimControl.gpio_out() & ((1u32 << 6) | (1u32 << 7))) == 0
     }
 }

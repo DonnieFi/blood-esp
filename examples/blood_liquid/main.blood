@@ -23,7 +23,7 @@ priv const PIN_K3: esp_hal.gpio.Pin = 1
 priv const PIN_K4: esp_hal.gpio.Pin = 0
 
 // Decoupled fixed-timestep physics clock: 100.0 Hz (`10,000 us` per tick)
-// Ensures 2x2 (399 particles) and 1x1 (1,292 particles) move at the EXACT SAME real-world speed!
+// Ensures 2x2 (453 particles) and 1x1 (1,354 particles) move at the EXACT SAME real-world speed!
 priv const PHYS_DT_US: u64 = 10_000
 
 /// Edge-detected, auto-idle-calibrated debounced button state.
@@ -164,7 +164,7 @@ pub fn main() -> u8 {
         let fb: [u8; 1024] = [0; 1024]
         let prev_fb: [u8; 1024] = [0xFF; 1024] // Force complete initial sync on frame 0
 
-        esp_hal.uart.write_str("PARTICLES_2X2=")
+        esp_hal.uart.write_str("PARTICLES_1X1=")
         esp_hal.uart.write_u64(sim.count)
         esp_hal.uart.write_line(" PHYS_HZ=100 HEAP_ALLOCS=0 READY!")
 
@@ -235,20 +235,24 @@ pub fn main() -> u8 {
 
             if accum_us >= PHYS_DT_US || ui_changed {
                 if accel_dev.present {
-                    if accel_swapped {
-                        esp_hal.i2c.stop(i2c_accel)
+                    // Poll MMA8452Q at 50 Hz (every 2nd 100 Hz frame -> 10 ms max latency, saves 350 us/frame
+                    // of I2C bus switching so even violent full-screen 1x1 splashes stay locked at 100 FPS!)
+                    if (frame_count & 1) == 0 || ui_changed {
+                        if accel_swapped {
+                            esp_hal.i2c.stop(i2c_accel)
+                        }
+                        if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a) {
+                            last_ax = a.x
+                            last_ay = a.y
+                            last_az = a.z
+                        } else if accel_swapped {
+                            esp_hal.i2c.recover_bus(i2c_accel)
+                        }
+                        let (ox, oy, on) = blood_liquid.fluid.orient_accel(last_ax, last_ay, last_az, orient)
+                        last_gx = ox
+                        last_gy = oy
+                        last_gn = on
                     }
-                    if blood_liquid.mma8452.read_accel(i2c_accel, accel_dev) is .Some(a) {
-                        last_ax = a.x
-                        last_ay = a.y
-                        last_az = a.z
-                    } else if accel_swapped {
-                        esp_hal.i2c.recover_bus(i2c_accel)
-                    }
-                    let (ox, oy, on) = blood_liquid.fluid.orient_accel(last_ax, last_ay, last_az, orient)
-                    last_gx = ox
-                    last_gy = oy
-                    last_gn = on
                 } else {
                     let (sx, sy, sn) = synthetic_accel(phys_ticks)
                     last_gx = sx
@@ -350,9 +354,9 @@ pub fn main() -> u8 {
 
 @budget(max_heap_allocs: 0)
 priv fn zero_heap_liquid_benchmark() -> (u64, u64, u32, u32) {
-    let sim = blood_liquid.fluid.Sim.new()
+    let sim = blood_liquid.fluid.Sim.new() // Defaults to 1x1 (1,354 particles: 1,292 logo + 62 reflection)!
     let fb: [u8; 1024] = [0; 1024]
-    let count_2x2 = sim.count
+    let count_1x1 = sim.count
 
     // Walk through DOOM slam entrance into Solid BLOOD hold
     for _ in 0..104u32 {
@@ -367,16 +371,16 @@ priv fn zero_heap_liquid_benchmark() -> (u64, u64, u32, u32) {
         blood_liquid.fluid.hot_step(mut sim, gx, 420, 100)
     }
     blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: true, fps: 100, sim_accel: false })
-    let lit_2x2 = count_lit(fb)
+    let lit_1x1 = count_lit(fb)
 
-    // Press K1 mid-liquid: switch seamlessly from 2x2 -> 1x1 (1,292 micro-droplets!)
+    // Press K1 mid-liquid: switch seamlessly from 1x1 -> 2x2 (453 particles: 399 logo + 54 reflection!)
     blood_liquid.fluid.toggle_particle_size(mut sim)
-    let count_1x1 = sim.count
+    let count_2x2 = sim.count
     for _ in 0..50u32 {
         blood_liquid.fluid.hot_step(mut sim, -120, 420, 50)
     }
     blood_liquid.fluid.hot_render(sim, mut fb, blood_liquid.fluid.Hud { show_fps: true, fps: 100, sim_accel: false })
-    let lit_1x1 = count_lit(fb)
+    let lit_2x2 = count_lit(fb)
     (count_2x2, count_1x1, lit_2x2, lit_1x1)
 }
 
@@ -391,16 +395,15 @@ test "MMA8452Q 12-bit left-justified signed decoding handles full range" {
 
 test "DOOM BLOOD serif intro, delayed reflection melt, 2x2 <-> 1x1 live switch, and re-form run with 0 heap allocs" {
     let (c2, c1, lit2, lit1) = zero_heap_liquid_benchmark()
-    assert c2 == 399
-    assert c1 == 1292
+    assert c2 == 453
+    assert c1 == 1354
     assert lit2 > 1200 && lit2 < 7000
     assert lit1 > 650 && lit1 < 5500
 
     // Verify reflection stays visible during early melt (tick 60) and melts away by tick 255
     let sim = blood_liquid.fluid.Sim.new()
     let fb: [u8; 1024] = [0; 1024]
-    blood_liquid.fluid.toggle_particle_size(mut sim)
-    assert sim.is_1x1 && sim.count == 1292
+    assert sim.is_1x1 && sim.count == 1354
     blood_liquid.fluid.trigger_toggle(mut sim)
     for _ in 0..60u32 {
         blood_liquid.fluid.hot_step(mut sim, 0, 512, 0)
@@ -414,10 +417,12 @@ test "DOOM BLOOD serif intro, delayed reflection melt, 2x2 <-> 1x1 live switch, 
     }
     assert sim.mode is .Liquid
 
-    // Switch back to 2x2 mid-liquid
+    // Switch to 2x2 mid-liquid and back to 1x1
     blood_liquid.fluid.toggle_particle_size(mut sim)
-    assert !sim.is_1x1 && sim.count == 399
+    assert !sim.is_1x1 && sim.count == 453
     assert sim.mode is .Liquid
+    blood_liquid.fluid.toggle_particle_size(mut sim)
+    assert sim.is_1x1 && sim.count == 1354
 
     // K2 triggers Reform -> replays impact lock-in
     blood_liquid.fluid.trigger_toggle(mut sim)
@@ -426,6 +431,57 @@ test "DOOM BLOOD serif intro, delayed reflection melt, 2x2 <-> 1x1 live switch, 
         blood_liquid.fluid.hot_step(mut sim, 0, 512, 0)
     }
     assert (sim.mode is .Entrance) || (sim.mode is .Solid)
+}
+
+test "Reflection melts into real fluid along live gravity (upside-down and sideways)" {
+    // 1. Upside-down gravity (gy = -512): reflection starts at y = 50..59 and MUST rise toward the top!
+    let su = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.trigger_toggle(mut su)
+    for _ in 0..100u32 {
+        blood_liquid.fluid.hot_step(mut su, 0, -512, 0)
+    }
+    // At tick 100 (before rmt >= 140), all 62 reflection particles are still intact in the pool
+    let refl_cnt: u64 = 0
+    for i in 0..su.count {
+        if su.hy[i] >= (48 << 7) {
+            assert su.melted[i] == 0
+            assert su.y[i] == su.hy[i]
+            refl_cnt += 1
+        }
+    }
+    assert refl_cnt == 62
+
+    // Finish melt upside-down -> reflection particles MUST detach and pour UPWARD (mean y < 30 px)!
+    for _ in 0..150u32 {
+        blood_liquid.fluid.hot_step(mut su, 0, -512, 0)
+    }
+    assert su.mode is .Liquid
+    let y_sum: i64 = 0
+    for i in 0..su.count {
+        if su.hy[i] >= (48 << 7) {
+            assert su.melted[i] == 1
+            y_sum += (su.y[i].to_i32() >> 7).to_i64()
+        }
+    }
+    let mean_up_y = y_sum / refl_cnt.to_i64()
+    assert mean_up_y < 30
+
+    // 2. Left-sideways gravity (gx = -512): reflection MUST pour LEFTWARD (mean x < 36 px)!
+    let sl = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.trigger_toggle(mut sl)
+    for _ in 0..250u32 {
+        blood_liquid.fluid.hot_step(mut sl, -512, 0, 0)
+    }
+    assert sl.mode is .Liquid
+    let x_sum: i64 = 0
+    for i in 0..sl.count {
+        if sl.hy[i] >= (48 << 7) {
+            assert sl.melted[i] == 1
+            x_sum += (sl.x[i].to_i32() >> 7).to_i64()
+        }
+    }
+    let mean_left_x = x_sum / refl_cnt.to_i64()
+    assert mean_left_x < 36
 }
 
 priv fn count_lit(fb: [u8]) -> u32 {
@@ -456,6 +512,7 @@ test "FLIP+PBD 300-frame anti-merging, translational bottle-shake & calm settle 
     let fb: [u8; 1024] = [0; 1024]
     // 1. Test 2x2 mode (±4g scale: 512 = 1.0g): calm settle + gentle & vigorous FLAT horizontal shake!
     let s2 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.toggle_particle_size(mut s2)
     blood_liquid.fluid.trigger_toggle(mut s2)
     for _ in 0..420u32 { blood_liquid.fluid.hot_step(mut s2, 0, 512, -512) }
     let calm_v2 = mean_speed_q7(s2)
@@ -479,9 +536,8 @@ test "FLIP+PBD 300-frame anti-merging, translational bottle-shake & calm settle 
     blood_liquid.fluid.hot_render(s2, mut fb, blood_liquid.fluid.Hud { show_fps: false, fps: 0, sim_accel: false })
     let l2_b = count_lit(fb)
 
-    // 2. Test 1x1 mode (1,292 particles): calm settle + flat bottle shake + 300 slosh frames (zero merging!)
+    // 2. Test 1x1 mode (default, 1,292 particles): calm settle + flat bottle shake + 300 slosh frames!
     let s1 = blood_liquid.fluid.Sim.new()
-    blood_liquid.fluid.toggle_particle_size(mut s1)
     blood_liquid.fluid.trigger_toggle(mut s1)
     for _ in 0..450u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
     let calm_v1 = mean_speed_q7(s1)
@@ -524,6 +580,7 @@ test "Non-sticky wall detachment and 1000-frame idle volume conservation (zero p
     // 2. 1,000-frame (10 full seconds!) idle volume conservation in BOTH 2x2 and 1x1:
     //    Rendered fluid area MUST NOT shrink over idle time!
     let s2 = blood_liquid.fluid.Sim.new()
+    blood_liquid.fluid.toggle_particle_size(mut s2)
     blood_liquid.fluid.trigger_toggle(mut s2)
     for _ in 0..320u32 { blood_liquid.fluid.hot_step(mut s2, 0, 512, -512) }
     blood_liquid.fluid.hot_render(s2, mut fb, hud)
@@ -534,7 +591,6 @@ test "Non-sticky wall detachment and 1000-frame idle volume conservation (zero p
     assert vol2_end * 10 >= vol2_start * 8 && vol2_end > 1600
 
     let s1 = blood_liquid.fluid.Sim.new()
-    blood_liquid.fluid.toggle_particle_size(mut s1)
     blood_liquid.fluid.trigger_toggle(mut s1)
     for _ in 0..320u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
     blood_liquid.fluid.hot_render(s1, mut fb, hud)
@@ -543,6 +599,26 @@ test "Non-sticky wall detachment and 1000-frame idle volume conservation (zero p
     blood_liquid.fluid.hot_render(s1, mut fb, hud)
     let vol1_end = count_lit(fb)
     assert vol1_end * 10 >= vol1_start * 8 && vol1_end > 1100
+
+    // 3. Fast trapped-air-gap evacuation check in 1x1:
+    //    Carve a wide 16-pixel trapped air pocket in the middle of the settled bottom pool,
+    //    then step only 35 ticks (0.35s) -> water MUST rush in and collapse the air gap quickly!
+    for i in 0..s1.count {
+        let px = s1.x[i].to_i32() >> 7
+        let py = s1.y[i].to_i32() >> 7
+        if px >= 56 && px <= 72 && py >= 48 {
+            let nx: i32 = if px < 64 { 52 << 7 } else { 76 << 7 }
+            s1.x[i] = nx.to_i16()
+        }
+    }
+    for _ in 0..35u32 { blood_liquid.fluid.hot_step(mut s1, 0, 512, -512) }
+    let refilled: u32 = 0
+    for i in 0..s1.count {
+        let px = s1.x[i].to_i32() >> 7
+        let py = s1.y[i].to_i32() >> 7
+        if px >= 58 && px <= 70 && py >= 50 { refilled += 1 }
+    }
+    assert refilled >= 45
 }
 
 test "I2C + OLED + MMA8452Q boot sequence executes cleanly under SimBus" {

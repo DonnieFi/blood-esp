@@ -195,9 +195,8 @@ static void init_sm_packets() noexcept {
 ESP_NOINLINE BENCH_HOT
 uint32_t crc32_compute(span<const uint8_t> data, span<const uint32_t> table, uint32_t init) noexcept {
     uint32_t crc = init;
-    const size_t n = data.size();
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t idx = (crc ^ static_cast<uint32_t>(data[i])) & 0xFFu;
+    for (uint8_t b : data) {
+        uint32_t idx = (crc ^ static_cast<uint32_t>(b)) & 0xFFu;
         crc = table[idx] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFFu;
@@ -231,55 +230,60 @@ static void bench_crc32_slice() noexcept {
 /* ============================================================================
  * Workload 2: telemetry_parse
  * ============================================================================ */
-static inline uint32_t rd_u16_le(span<const uint8_t> b, size_t o) noexcept {
-    return static_cast<uint32_t>(b[o]) | (static_cast<uint32_t>(b[o + 1]) << 8);
+__attribute__((always_inline))
+static inline uint32_t rd_u16_le(const uint8_t* p, size_t o) noexcept {
+    return static_cast<uint32_t>(p[o]) | (static_cast<uint32_t>(p[o + 1]) << 8);
 }
 
-static inline uint32_t rd_u32_le(span<const uint8_t> b, size_t o) noexcept {
-    return static_cast<uint32_t>(b[o]) |
-           (static_cast<uint32_t>(b[o + 1]) << 8) |
-           (static_cast<uint32_t>(b[o + 2]) << 16) |
-           (static_cast<uint32_t>(b[o + 3]) << 24);
+__attribute__((always_inline))
+static inline uint32_t rd_u32_le(const uint8_t* p, size_t o) noexcept {
+    return static_cast<uint32_t>(p[o]) |
+           (static_cast<uint32_t>(p[o + 1]) << 8) |
+           (static_cast<uint32_t>(p[o + 2]) << 16) |
+           (static_cast<uint32_t>(p[o + 3]) << 24);
 }
 
 ESP_NOINLINE BENCH_HOT
 uint32_t telemetry_parse_frames(span<const uint8_t> buf, size_t n_frames, uint32_t seed) noexcept {
+    const size_t avail = buf.size() / 32u;
+    const size_t count = (n_frames < avail) ? n_frames : avail;
+    if (count == 0u) {
+        return seed;
+    }
+
+    const uint8_t* p = buf.data();
     uint32_t digest = seed;
-    uint32_t last_seq = 0u;
-    bool has_prev = false;
+    uint32_t min_seq = 0u;
     uint32_t valid_count = 0u;
-    const size_t len = buf.size();
 
-    for (size_t f = 0; f < n_frames; ++f) {
-        size_t off = f * 32u;
-        if (off + 32u > len) {
-            break;
+    for (size_t rem = count; rem != 0u; --rem, p += 32u) {
+        if (rd_u16_le(p, 0u) == 0xB10Du) [[likely]] {
+            const uint32_t seq = rd_u16_le(p, 2u);
+            if (seq >= min_seq) [[likely]] {
+                const uint32_t t_u = rd_u32_le(p, 4u) + 40000u;
+                if (t_u <= 165000u) [[likely]] {
+                    const uint32_t pressure_pa = rd_u32_le(p, 8u);
+                    if ((pressure_pa - 80000u) <= 40000u) [[likely]] {
+                        const uint32_t humidity = rd_u16_le(p, 12u);
+                        if (humidity <= 10000u) [[likely]] {
+                            min_seq = seq + 1u;
+                            valid_count += 1u;
+
+                            const uint32_t flags = rd_u16_le(p, 14u);
+                            const uint32_t hdr_val = t_u * 17u + pressure_pa + humidity * 31u + flags * 257u + seq * 13u;
+
+                            uint32_t sensor_mix = rd_u32_le(p, 16u) * 3u;
+                            sensor_mix += rd_u32_le(p, 20u) * 5u;
+                            sensor_mix += rd_u32_le(p, 24u) * 7u;
+                            sensor_mix += rd_u32_le(p, 28u) * 11u;
+
+                            const uint32_t frame_val = hdr_val ^ sensor_mix;
+                            digest = rotl32(digest, 5u) + (frame_val ^ 0x9E3779B9u);
+                        }
+                    }
+                }
+            }
         }
-        uint32_t magic = rd_u16_le(buf, off);
-        uint32_t seq = rd_u16_le(buf, off + 2u);
-        int32_t temp_mc = static_cast<int32_t>(rd_u32_le(buf, off + 4u));
-        uint32_t pressure_pa = rd_u32_le(buf, off + 8u);
-        uint32_t humidity = rd_u16_le(buf, off + 12u);
-        uint32_t flags = rd_u16_le(buf, off + 14u);
-        uint32_t ch0 = rd_u32_le(buf, off + 16u);
-        uint32_t ch1 = rd_u32_le(buf, off + 20u);
-        uint32_t ch2 = rd_u32_le(buf, off + 24u);
-        uint32_t ch3 = rd_u32_le(buf, off + 28u);
-
-        if (magic != 0xB10Du) continue;
-        if (has_prev && seq <= last_seq) continue;
-        if (temp_mc < -40000 || temp_mc > 125000) continue;
-        if (pressure_pa < 80000u || pressure_pa > 120000u) continue;
-        if (humidity > 10000u) continue;
-
-        last_seq = seq;
-        has_prev = true;
-        valid_count += 1u;
-
-        uint32_t t_u = static_cast<uint32_t>(temp_mc + 40000);
-        uint32_t sensor_mix = ch0 * 3u + ch1 * 5u + ch2 * 7u + ch3 * 11u;
-        uint32_t frame_val = (t_u * 17u + pressure_pa + humidity * 31u + flags * 257u + seq * 13u) ^ sensor_mix;
-        digest = rotl32(digest, 5u) + (frame_val ^ 0x9E3779B9u);
     }
 
     return digest ^ (valid_count * 0x85EBCA6Bu);
@@ -311,12 +315,13 @@ static void bench_telemetry_parse() noexcept {
  * ============================================================================ */
 ESP_NOINLINE BENCH_HOT
 void dsp_fir_q15_kernel(int32_t* BENCH_RESTRICT out, const int32_t* BENCH_RESTRICT inp, const int32_t* BENCH_RESTRICT coeff, size_t n) noexcept {
-    for (size_t i = 0; i < n; ++i) {
+    int32_t* const out_end = out + n;
+    for (; out != out_end; ++out, ++inp) {
         int32_t acc = 0;
         for (size_t k = 0; k < 16; ++k) {
-            acc += inp[i + k] * coeff[k];
+            acc += inp[k] * coeff[k];
         }
-        out[i] = acc >> 15;
+        *out = acc >> 15;
     }
 }
 
@@ -365,7 +370,9 @@ uint32_t mmio_gpio_burst_kernel(uint32_t pairs) noexcept {
     volatile uint32_t* const w1tc = reinterpret_cast<volatile uint32_t*>(0x6009100Cu);
 #endif
     constexpr uint32_t mask = (1u << 2);
-    for (uint32_t i = 0; i < pairs; ++i) {
+    uint32_t rem = pairs;
+    while (rem != 0u) {
+        --rem;
         *w1ts = mask;
         *w1tc = mask;
     }
@@ -853,9 +860,8 @@ static void bench_cold_flash_sm() noexcept {
 ESP_NOINLINE BENCH_HOT
 uint32_t fnv1a_compute(span<const uint8_t> data, uint32_t init) noexcept {
     uint32_t h = init;
-    const size_t n = data.size();
-    for (size_t i = 0; i < n; ++i) {
-        h = (h ^ static_cast<uint32_t>(data[i])) * 0x01000193u;
+    for (uint8_t b : data) {
+        h = (h ^ static_cast<uint32_t>(b)) * 0x01000193u;
     }
     return h;
 }

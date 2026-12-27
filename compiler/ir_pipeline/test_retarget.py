@@ -75,6 +75,7 @@ def test_retarget_hot_cold_and_grammar() -> None:
     assert 'target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"' in out
     assert '"frame-pointer"="none"' in out
     assert '"target-cpu"="generic-rv32"' in out
+    assert '"tune-cpu"="sifive-e31"' in out
     assert '"target-features"="+32bit,+a,+c,+i,+m,+zicsr"' in out
     # Global thread_local removed, BUT string constant containing "thread_local " preserved intact!
     assert '@__blood_heap_allocs = external hidden global i64, align 8' in out

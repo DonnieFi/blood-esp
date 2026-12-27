@@ -270,6 +270,7 @@ def flash_and_capture(
             # Clean hardware reset so every run starts from identical power-on state
             set_lines(False, True)
             time.sleep(0.06)
+            termios.tcflush(fd, termios.TCIFLUSH)
             set_lines(False, False)
 
             buf = bytearray()

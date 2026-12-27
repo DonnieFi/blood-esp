@@ -39,6 +39,11 @@ from pathlib import Path
 RV32_DATALAYOUT = 'target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"'
 RV32_TRIPLE = 'target triple = "riscv32-unknown-none-elf"'
 RV32_CPU = "generic-rv32"
+# ESP32-C6 HP Core is a single-issue 4-stage in-order RV32IMAC core. Keeping
+# target-cpu=generic-rv32 enforces strict RV32IMAC+Zicsr+Zifencei ISA legality
+# while tune-cpu=sifive-e31 activates LLVM's in-order RV32 scheduling model
+# (matching C++20 -mtune=sifive-e31 and Rust Opt -C target-cpu=sifive-e31).
+RV32_TUNE_CPU = "sifive-e31"
 RV32_FEATURES = "+32bit,+a,+c,+i,+m,+relax,+zaamo,+zalrsc,+zca,+zicsr,+zifencei,+zmmul"
 
 WIFI_STACK_MIN_KB = 16
@@ -978,6 +983,14 @@ def retarget_blood_shard(
         if line.startswith("attributes #"):
             nl = line
             nl = re.sub(r'"target-cpu"="[^"]*"', f'"target-cpu"="{RV32_CPU}"', nl)
+            if '"tune-cpu"=' in nl:
+                nl = re.sub(r'"tune-cpu"="[^"]*"', f'"tune-cpu"="{RV32_TUNE_CPU}"', nl)
+            elif f'"target-cpu"="{RV32_CPU}"' in nl:
+                nl = nl.replace(
+                    f'"target-cpu"="{RV32_CPU}"',
+                    f'"target-cpu"="{RV32_CPU}" "tune-cpu"="{RV32_TUNE_CPU}"',
+                    1,
+                )
             nl = re.sub(r'"target-features"="[^"]*"', f'"target-features"="{target_features}"', nl)
             nl = nl.replace('"frame-pointer"="non-leaf"', '"frame-pointer"="none"')
             nl = nl.replace('"frame-pointer"="all"', '"frame-pointer"="none"')
@@ -1607,10 +1620,11 @@ def build_blood_esp32c6(
             "--data-sections",
             "--filetype=obj",
         ]
-        # ESP32-C6 HP Core microarchitecture: align hot RV32C loop headers to 4-byte
-        # fetch boundaries to avoid +1 cycle/iteration misaligned 32-bit fetch stalls!
+        # ESP32-C6 HP Core microarchitecture: align hot RV32C functions and loop headers
+        # to 4-byte fetch boundaries and run post-RA in-order scheduling to hide 1-cycle
+        # load-use latency on tight loops.
         if opt_level in ("O3", "O2"):
-            llc_cmd.append("--align-loops=4")
+            llc_cmd.extend(["--align-loops=4", "--align-all-functions=2", "--enable-post-misched=true"])
         llc_cmd.extend([str(opt_bc), "-o", str(app_o)])
         run_cmd(llc_cmd)
 

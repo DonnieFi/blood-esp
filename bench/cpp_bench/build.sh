@@ -57,15 +57,22 @@ build_variant() {
 
     echo "=== Building C++20 variant: $name ($opt_flag, label=$opt_label, align_loops=$align_loops) ==="
 
+    local fe_tune_args=()
+    local be_tune_args=()
+    if [[ "$align_loops" == "yes" ]]; then
+        fe_tune_args=(-mtune=sifive-e31 -falign-functions=4)
+        be_tune_args=(-mtune=sifive-e31 -falign-loops=4 -falign-functions=4 -mllvm -enable-post-misched)
+    fi
+
     # Compile C++20 benchmark + hardware intrinsics to LLVM bitcode for Full-LTO
-    clang++ "${TARGET_FLAGS[@]}" -std=c++20 -fno-exceptions -fno-rtti \
+    clang++ "${TARGET_FLAGS[@]}" "${fe_tune_args[@]}" -std=c++20 -fno-exceptions -fno-rtti \
         "$opt_flag" -emit-llvm -c \
         -DBENCH_OPT_LABEL="\"$opt_label\"" \
         "${extra_defs[@]}" \
         "$SCRIPT_DIR/bench_main.cpp" \
         -o "$BUILD_DIR/${name}_main.bc"
 
-    clang "${TARGET_FLAGS[@]}" "$opt_flag" -emit-llvm -c \
+    clang "${TARGET_FLAGS[@]}" "${fe_tune_args[@]}" "$opt_flag" -emit-llvm -c \
         "$RT_DIR/esp_intrinsics.c" \
         -o "$BUILD_DIR/${name}_intrinsics.bc"
 
@@ -73,12 +80,7 @@ build_variant() {
     llvm-link "$BUILD_DIR/${name}_main.bc" "$BUILD_DIR/${name}_intrinsics.bc" \
         -o "$BUILD_DIR/${name}_linked.bc"
 
-    local align_args=()
-    if [[ "$align_loops" == "yes" ]]; then
-        align_args=(-falign-loops=4)
-    fi
-
-    clang "${CODEGEN_FLAGS[@]}" "$opt_flag" "${align_args[@]}" -c \
+    clang "${CODEGEN_FLAGS[@]}" "$opt_flag" "${be_tune_args[@]}" -c \
         "$BUILD_DIR/${name}_linked.bc" \
         -o "$BUILD_DIR/${name}_lto.o"
 

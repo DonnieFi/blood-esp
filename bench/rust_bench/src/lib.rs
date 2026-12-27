@@ -208,126 +208,149 @@ pub mod workloads {
 
     #[cfg(not(feature = "opt-safe"))]
     #[inline(always)]
+    fn parse_telemetry_frame(buf: &[u8], off: usize, min_seq: u32) -> Option<(u32, u32)> {
+        let magic = rd_u16_le(buf, off);
+        if magic != 0xB10D {
+            return None;
+        }
+        let seq = rd_u16_le(buf, off + 2);
+        if seq < min_seq {
+            return None;
+        }
+        let temp_mc = rd_u32_le(buf, off + 4) as i32;
+        let t_u = temp_mc.wrapping_add(40_000) as u32;
+        if t_u > 165_000 {
+            return None;
+        }
+        let pressure_pa = rd_u32_le(buf, off + 8);
+        if pressure_pa.wrapping_sub(80_000) > 40_000 {
+            return None;
+        }
+        let humidity = rd_u16_le(buf, off + 12);
+        if humidity > 10_000 {
+            return None;
+        }
+
+        let flags = rd_u16_le(buf, off + 14);
+        let ch0 = rd_u32_le(buf, off + 16);
+        let ch1 = rd_u32_le(buf, off + 20);
+        let ch2 = rd_u32_le(buf, off + 24);
+        let ch3 = rd_u32_le(buf, off + 28);
+
+        let sensor_mix = ch0
+            .wrapping_mul(3)
+            .wrapping_add(ch1.wrapping_mul(5))
+            .wrapping_add(ch2.wrapping_mul(7))
+            .wrapping_add(ch3.wrapping_mul(11));
+        let frame_val = t_u
+            .wrapping_mul(17)
+            .wrapping_add(pressure_pa)
+            .wrapping_add(humidity.wrapping_mul(31))
+            .wrapping_add(flags.wrapping_mul(257))
+            .wrapping_add(seq.wrapping_mul(13))
+            ^ sensor_mix;
+        Some((seq, frame_val))
+    }
+
+    #[cfg(not(feature = "opt-safe"))]
+    #[inline(always)]
     pub fn telemetry_parse_frames_body(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
         let mut digest = seed;
-        let mut last_seq: u32 = 0;
-        let mut has_prev = false;
+        let mut min_seq: u32 = 0;
         let mut valid_count: u32 = 0;
         let len = buf.len();
+        let mut off = 0usize;
+        let mut rem = n_frames;
 
-        for f in 0..n_frames {
-            let off = f * 32;
+        while rem != 0 {
             if off + 32 > len {
                 break;
             }
-            let magic = rd_u16_le(buf, off);
-            let seq = rd_u16_le(buf, off + 2);
-            let temp_mc = rd_u32_le(buf, off + 4) as i32;
-            let pressure_pa = rd_u32_le(buf, off + 8);
-            let humidity = rd_u16_le(buf, off + 12);
-            let flags = rd_u16_le(buf, off + 14);
-            let ch0 = rd_u32_le(buf, off + 16);
-            let ch1 = rd_u32_le(buf, off + 20);
-            let ch2 = rd_u32_le(buf, off + 24);
-            let ch3 = rd_u32_le(buf, off + 28);
-
-            if magic != 0xB10D {
-                continue;
+            if let Some((seq, frame_val)) = parse_telemetry_frame(buf, off, min_seq) {
+                min_seq = seq + 1;
+                valid_count = valid_count.wrapping_add(1);
+                digest = digest
+                    .rotate_left(5)
+                    .wrapping_add(frame_val ^ 0x9E37_79B9);
             }
-            if has_prev && seq <= last_seq {
-                continue;
-            }
-            if temp_mc < -40_000 || temp_mc > 125_000 {
-                continue;
-            }
-            if pressure_pa < 80_000 || pressure_pa > 120_000 {
-                continue;
-            }
-            if humidity > 10_000 {
-                continue;
-            }
-
-            last_seq = seq;
-            has_prev = true;
-            valid_count = valid_count.wrapping_add(1);
-
-            let t_u = (temp_mc + 40_000) as u32;
-            let sensor_mix = ch0
-                .wrapping_mul(3)
-                .wrapping_add(ch1.wrapping_mul(5))
-                .wrapping_add(ch2.wrapping_mul(7))
-                .wrapping_add(ch3.wrapping_mul(11));
-            let frame_val = t_u
-                .wrapping_mul(17)
-                .wrapping_add(pressure_pa)
-                .wrapping_add(humidity.wrapping_mul(31))
-                .wrapping_add(flags.wrapping_mul(257))
-                .wrapping_add(seq.wrapping_mul(13))
-                ^ sensor_mix;
-            digest = digest
-                .rotate_left(5)
-                .wrapping_add(frame_val ^ 0x9E37_79B9);
+            off = off.wrapping_add(32);
+            rem -= 1;
         }
 
         digest ^ valid_count.wrapping_mul(0x85EB_CA6B)
     }
 
     #[cfg(feature = "opt-safe")]
+    #[cold]
+    #[inline(always)]
+    fn unlikely() {}
+
+    #[cfg(feature = "opt-safe")]
     #[inline(always)]
     pub fn telemetry_parse_frames_body(buf: &[u8], n_frames: usize, seed: u32) -> u32 {
+        let all = buf.as_chunks::<32>().0;
+        let count = n_frames.min(all.len());
         let mut digest = seed;
-        let mut last_seq: u32 = 0;
-        let mut has_prev = false;
+        let mut min_seq: u32 = 0;
         let mut valid_count: u32 = 0;
 
-        for c in buf.chunks_exact(32).take(n_frames) {
-            let magic = u16::from_le_bytes([c[0], c[1]]) as u32;
-            let seq = u16::from_le_bytes([c[2], c[3]]) as u32;
-            let temp_mc = i32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-            let pressure_pa = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-            let humidity = u16::from_le_bytes([c[12], c[13]]) as u32;
-            let flags = u16::from_le_bytes([c[14], c[15]]) as u32;
-            let ch0 = u32::from_le_bytes([c[16], c[17], c[18], c[19]]);
-            let ch1 = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
-            let ch2 = u32::from_le_bytes([c[24], c[25], c[26], c[27]]);
-            let ch3 = u32::from_le_bytes([c[28], c[29], c[30], c[31]]);
+        if let Some(frames) = all.get(..count) {
+            let mut i = 0;
+            while i < frames.len() {
+                let c = &frames[i];
+                let magic = u16::from_le_bytes([c[0], c[1]]) as u32;
+                if magic == 0xB10D {
+                    let seq = u16::from_le_bytes([c[2], c[3]]) as u32;
+                    if seq >= min_seq {
+                        let temp_mc = i32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                        let t_u = (temp_mc as u32).wrapping_add(40_000);
+                        if t_u <= 165_000 {
+                            let pressure_pa = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                            if pressure_pa.wrapping_sub(80_000) <= 40_000 {
+                                let humidity = u16::from_le_bytes([c[12], c[13]]) as u32;
+                                if humidity <= 10_000 {
+                                    min_seq = seq + 1;
+                                    valid_count = valid_count.wrapping_add(1);
 
-            if magic != 0xB10D {
-                continue;
-            }
-            if has_prev && seq <= last_seq {
-                continue;
-            }
-            if temp_mc < -40_000 || temp_mc > 125_000 {
-                continue;
-            }
-            if pressure_pa < 80_000 || pressure_pa > 120_000 {
-                continue;
-            }
-            if humidity > 10_000 {
-                continue;
-            }
+                                    let flags = u16::from_le_bytes([c[14], c[15]]) as u32;
+                                    let hdr_val = t_u
+                                        .wrapping_mul(17)
+                                        .wrapping_add(pressure_pa)
+                                        .wrapping_add(humidity.wrapping_mul(31))
+                                        .wrapping_add(flags.wrapping_mul(257))
+                                        .wrapping_add(seq.wrapping_mul(13));
 
-            last_seq = seq;
-            has_prev = true;
-            valid_count = valid_count.wrapping_add(1);
+                                    let ch0 = u32::from_le_bytes([c[16], c[17], c[18], c[19]]);
+                                    let ch1 = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
+                                    let ch2 = u32::from_le_bytes([c[24], c[25], c[26], c[27]]);
+                                    let ch3 = u32::from_le_bytes([c[28], c[29], c[30], c[31]]);
+                                    let sensor_mix = ch0
+                                        .wrapping_mul(3)
+                                        .wrapping_add(ch1.wrapping_mul(5))
+                                        .wrapping_add(ch2.wrapping_mul(7))
+                                        .wrapping_add(ch3.wrapping_mul(11));
 
-            let t_u = (temp_mc + 40_000) as u32;
-            let sensor_mix = ch0
-                .wrapping_mul(3)
-                .wrapping_add(ch1.wrapping_mul(5))
-                .wrapping_add(ch2.wrapping_mul(7))
-                .wrapping_add(ch3.wrapping_mul(11));
-            let frame_val = t_u
-                .wrapping_mul(17)
-                .wrapping_add(pressure_pa)
-                .wrapping_add(humidity.wrapping_mul(31))
-                .wrapping_add(flags.wrapping_mul(257))
-                .wrapping_add(seq.wrapping_mul(13))
-                ^ sensor_mix;
-            digest = digest
-                .rotate_left(5)
-                .wrapping_add(frame_val ^ 0x9E37_79B9);
+                                    let frame_val = hdr_val ^ sensor_mix;
+                                    digest = digest
+                                        .rotate_left(5)
+                                        .wrapping_add(frame_val ^ 0x9E37_79B9);
+                                } else {
+                                    unlikely();
+                                }
+                            } else {
+                                unlikely();
+                            }
+                        } else {
+                            unlikely();
+                        }
+                    } else {
+                        unlikely();
+                    }
+                } else {
+                    unlikely();
+                }
+                i += 1;
+            }
         }
 
         digest ^ valid_count.wrapping_mul(0x85EB_CA6B)
@@ -352,7 +375,7 @@ pub mod workloads {
     #[cfg(feature = "opt-safe")]
     #[inline(always)]
     pub fn dsp_fir_q15_kernel_body(out: &mut [i32], inp: &[i32], coeff: &[i32; 16]) {
-        for (o, win) in out.iter_mut().zip(inp.windows(16)) {
+        for (o, win) in out.iter_mut().zip(inp.array_windows::<16>()) {
             let mut acc: i32 = 0;
             for (&s, &c) in win.iter().zip(coeff.iter()) {
                 acc = acc.wrapping_add(s.wrapping_mul(c));
@@ -550,7 +573,9 @@ pub mod workloads {
         match mode {
             0 => {
                 const RC: [u32; 4] = [0x9E37_79B9, 0x7F4A_7C15, 0xF39C_C060, 0x5CED_C834];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     a = a.wrapping_add(b).wrapping_add(k);
                     d = (d ^ a).rotate_left(16);
                     c = c.wrapping_add(d);
@@ -559,45 +584,68 @@ pub mod workloads {
                     d = (d ^ a).rotate_left(8);
                     c = c.wrapping_add(d);
                     b = (b ^ c).rotate_left(7);
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             1 => {
                 const RC: [u32; 4] = [0x1082_276B, 0xF3A2_7251, 0xF86C_6A11, 0xD0C1_8E95];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     a = a.rotate_right(8).wrapping_add(b) ^ k;
                     b = b.rotate_left(3) ^ a;
                     c = c.rotate_right(7).wrapping_add(d) ^ a;
                     d = d.rotate_left(2) ^ c;
                     a ^= d >> 5;
                     c = c.wrapping_add(b & 0xFFFF);
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             2 => {
                 let mut s = 0u32;
-                for _ in 0..4 {
+                let mut r = 0usize;
+                loop {
                     s = s.wrapping_add(0x9E37_79B9);
                     a = a.wrapping_add(((b << 4) ^ (b >> 5)).wrapping_add(b)) ^ s.wrapping_add(c);
                     b = b.wrapping_add(((a << 4) ^ (a >> 5)).wrapping_add(a)) ^ s.wrapping_add(d);
                     c ^= a.rotate_left(11);
                     d = d.wrapping_sub(b.rotate_right(9));
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             3 => {
                 const RC: [u32; 4] = [0x9E37_7904, 0x9E37_7903, 0x9E37_7902, 0x9E37_7901];
-                for &r in &RC {
+                let mut r = 0usize;
+                loop {
+                    let rc = RC[r];
                     let x = a.rotate_left(24);
                     let y = b.rotate_left(9);
                     let z = c;
                     c = x ^ (z << 1) ^ ((y & z) << 2);
                     b = y ^ x ^ ((x | z) << 1);
                     a = z ^ y ^ ((x & y) << 3);
-                    d = d.wrapping_add(a).wrapping_add(r);
+                    d = d.wrapping_add(a).wrapping_add(rc);
                     a ^= d.rotate_left(5);
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             4 => {
                 const RC: [u32; 4] = [0xC3EF_E9DB, 0x4462_6B02, 0x79E2_7C8A, 0x78DF_30EC];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     let n0 = (a ^ k).wrapping_add(b ^ d).rotate_left(9);
                     let n1 = (b ^ k).wrapping_add(c ^ a).rotate_right(5);
                     let n2 = (c ^ k).wrapping_add(d ^ b).rotate_right(3);
@@ -606,20 +654,32 @@ pub mod workloads {
                     b = n1;
                     c = n2;
                     d = n3;
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             5 => {
                 const RC: [u32; 4] = [0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2D, 0x1656_67B1];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     a = (a ^ (a >> 16)).wrapping_mul(k);
                     b = b.wrapping_add(a.rotate_left(13)) ^ c;
                     c = (c ^ (c >> 15)).wrapping_mul(0x045D_9F3B);
                     d = d.wrapping_sub(c.rotate_right(7)) ^ b;
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             6 => {
                 const RC: [u32; 4] = [0xA5A5_5A5A, 0x3C3C_C3C3, 0x6969_9696, 0xF0F0_0F0F];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     let f1 = (a.rotate_left(1) & a.rotate_left(8)) ^ a.rotate_left(2);
                     let na = b ^ f1 ^ k;
                     let f2 = (c.rotate_left(1) & c.rotate_left(8)) ^ c.rotate_left(2);
@@ -628,15 +688,25 @@ pub mod workloads {
                     a = na;
                     d = c;
                     c = nc;
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
             _ => {
                 const RC: [u32; 4] = [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A];
-                for &k in &RC {
+                let mut r = 0usize;
+                loop {
+                    let k = RC[r];
                     b ^= a.wrapping_add(d).wrapping_add(k).rotate_left(7);
                     c ^= b.wrapping_add(a).rotate_left(9);
                     d ^= c.wrapping_add(b).rotate_left(13);
                     a ^= d.wrapping_add(c).rotate_left(18);
+                    r += 1;
+                    if r == 4 {
+                        break;
+                    }
                 }
             }
         }
@@ -646,8 +716,14 @@ pub mod workloads {
 
     #[inline(always)]
     pub fn sm_stage3_ecc_route_body(t2: u32, w0: u32, w2: u32, w3: u32) -> u32 {
+        #[cfg(not(feature = "opt-safe"))]
         let p0 = (t2 ^ (t2 >> 16)) & 0xFFFF;
+        #[cfg(not(feature = "opt-safe"))]
         let p1 = (p0 ^ (p0 >> 8)) & 0xFF;
+        #[cfg(feature = "opt-safe")]
+        let p0 = t2 ^ (t2 >> 16);
+        #[cfg(feature = "opt-safe")]
+        let p1 = p0 ^ (p0 >> 8);
         let syn = (p1 ^ (p1 >> 4)) & 0xF;
         let route = ((t2 >> 8) ^ syn) & 0xF;
         let x = t2 ^ syn.wrapping_mul(0x0101_0101);
@@ -758,7 +834,8 @@ pub mod workloads {
         let mut v2 = w0 ^ 0x6C79_6765;
         let mut v3 = w1 ^ 0x7465_6462;
 
-        for _ in 0..2 {
+        let mut r = 0usize;
+        loop {
             v0 = v0.wrapping_add(v1);
             v1 = v1.rotate_left(5) ^ v0;
             v0 = v0.rotate_left(16);
@@ -769,6 +846,10 @@ pub mod workloads {
             v2 = v2.wrapping_add(v1);
             v1 = v1.rotate_left(7) ^ v2;
             v2 = v2.rotate_left(16);
+            r += 1;
+            if r == 2 {
+                break;
+            }
         }
 
         let mac = v0 ^ v1 ^ v2 ^ v3;
@@ -844,7 +925,8 @@ pub mod workloads {
     #[inline(always)]
     pub fn run_sm_pass_body(pkts: &[u32], state: u32) -> u32 {
         let mut s = state;
-        for p in 0..128 {
+        let mut p = 0usize;
+        loop {
             let base = p * 4;
             let w0 = pkts[base];
             let w1 = pkts[base + 1];
@@ -854,6 +936,10 @@ pub mod workloads {
             let t2 = super::kernels::sm_stage2_cipher(t1, w1, w2, w3);
             let t3 = super::kernels::sm_stage3_ecc_route(t2, w0, w2, w3);
             s = super::kernels::sm_stage4_compress_mac(t3, s, w0, w1);
+            p += 1;
+            if p == 128 {
+                break;
+            }
         }
         s
     }
@@ -862,15 +948,15 @@ pub mod workloads {
     #[inline(always)]
     pub fn run_sm_pass_body(pkts: &[u32], state: u32) -> u32 {
         let mut s = state;
-        for chunk in pkts.chunks_exact(4).take(128) {
-            let w0 = chunk[0];
-            let w1 = chunk[1];
-            let w2 = chunk[2];
-            let w3 = chunk[3];
-            let t1 = super::kernels::sm_stage1_classify(s, w0, w1, w2, w3);
-            let t2 = super::kernels::sm_stage2_cipher(t1, w1, w2, w3);
-            let t3 = super::kernels::sm_stage3_ecc_route(t2, w0, w2, w3);
-            s = super::kernels::sm_stage4_compress_mac(t3, s, w0, w1);
+        let all = pkts.as_chunks::<4>().0;
+        let count = all.len().min(128);
+        if let Some(chunks) = all.get(..count) {
+            for &[w0, w1, w2, w3] in chunks {
+                let t1 = super::kernels::sm_stage1_classify(s, w0, w1, w2, w3);
+                let t2 = super::kernels::sm_stage2_cipher(t1, w1, w2, w3);
+                let t3 = super::kernels::sm_stage3_ecc_route(t2, w0, w2, w3);
+                s = super::kernels::sm_stage4_compress_mac(t3, s, w0, w1);
+            }
         }
         s
     }
@@ -880,11 +966,8 @@ pub mod workloads {
      * ------------------------------------------------------------------------ */
     #[inline(always)]
     pub fn fnv1a_compute_body(data: &[u8], init: u32) -> u32 {
-        let mut h = init;
-        for &b in data {
-            h = (h ^ (b as u32)).wrapping_mul(0x0100_0193);
-        }
-        h
+        data.iter()
+            .fold(init, |h, &b| (h ^ (b as u32)).wrapping_mul(0x0100_0193))
     }
 }
 
@@ -976,13 +1059,13 @@ fn mmio_gpio_burst_kernel(pairs: u32) -> u32 {
     const W1TS: *mut u32 = 0x6009_1008 as *mut u32;
     const W1TC: *mut u32 = 0x6009_100C as *mut u32;
     const MASK: u32 = 1u32 << 2;
-    let mut i: u32 = 0;
-    while i < pairs {
+    let mut rem = pairs;
+    while rem != 0 {
+        rem -= 1;
         unsafe {
             core::ptr::write_volatile(W1TS, MASK);
             core::ptr::write_volatile(W1TC, MASK);
         }
-        i += 1;
     }
     pairs.wrapping_mul(2) ^ 0x6009_1008
 }

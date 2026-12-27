@@ -10,7 +10,7 @@
 </style>
 </head>
 <body>
-<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="720" viewBox="0 0 1240 720">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="810" viewBox="0 0 1280 810">
   <defs>
     <radialGradient id="topGlow" cx="12%" cy="0%" r="50%">
       <stop offset="0%" stop-color="#E11D48" stop-opacity="0.14"/>
@@ -23,116 +23,136 @@
     </linearGradient>
   </defs>
 
-  <rect width="1240" height="720" fill="#0A0C10"/>
-  <rect width="1240" height="720" fill="url(#topGlow)"/>
+  <rect width="1280" height="810" fill="#0A0C10"/>
+  <rect width="1280" height="810" fill="url(#topGlow)"/>
 
   <text x="52" y="48" font-family="Inter, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#F8FAFC" letter-spacing="-0.5">Bare-Metal Blood vs. Safe Rust &amp; C++20 on ESP32-C6</text>
-  <text x="52" y="72" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11.5" fill="#7D899C">160 MHz RV32IMAC · No FPU · No OS · Stock Blood 0.0.25 · rustc 1.99 · clang 23 · 231 silicon runs</text>
+  <text x="52" y="72" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11.5" fill="#7D899C">160 MHz RV32IMAC · No FPU · No OS · Identical Algorithms · Blood 0.0.25 · rustc 1.99 · clang 23 · 231 silicon runs</text>
 
-  <line x1="52" y1="92" x2="1188" y2="92" stroke="#1C2230" stroke-width="1"/>
-  <text x="52" y="128" font-family="Inter, sans-serif">
-    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.35x</tspan>
-    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster than Safe Rust</tspan>
+  <line x1="52" y1="92" x2="1228" y2="92" stroke="#1C2230" stroke-width="1"/>
+  <text x="52" y="128" font-family="Inter, DejaVu Sans, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.46x</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster than Safe Rust (-O3)</tspan>
   </text>
-  <text x="52" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">6-kernel geomean (1.40x incl. cold-cache)</text>
+  <text x="52" y="148" font-family="Inter, DejaVu Sans, sans-serif" font-size="11.5" fill="#7D899C">6-workload geomean (1.39x warm · 1.86x cold wake)</text>
 
-  <line x1="438" y1="104" x2="438" y2="152" stroke="#1C2230" stroke-width="1"/>
-  <text x="462" y="128" font-family="Inter, sans-serif">
-    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.81x</tspan>
-    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster cold-cache wake</tspan>
+  <line x1="446" y1="104" x2="446" y2="152" stroke="#1C2230" stroke-width="1"/>
+  <text x="470" y="128" font-family="Inter, DejaVu Sans, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.23x</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster than idiomatic C++20</tspan>
   </text>
-  <text x="462" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">Auto Hot-IRAM vs Flash (44.6k vs 80.6k cyc)</text>
+  <text x="470" y="148" font-family="Inter, DejaVu Sans, sans-serif" font-size="11.5" fill="#7D899C">Auto noalias + Hot-IRAM (1.14x warm, no __restrict__)</text>
 
-  <line x1="848" y1="104" x2="848" y2="152" stroke="#1C2230" stroke-width="1"/>
-  <text x="872" y="128" font-family="Inter, sans-serif">
-    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">0</tspan>
-    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">inner bounds traps · 736 B .rodata</tspan>
+  <line x1="872" y1="104" x2="872" y2="152" stroke="#1C2230" stroke-width="1"/>
+  <text x="896" y="128" font-family="Inter, DejaVu Sans, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.00x</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">parity vs. hand-tuned IRAM</tspan>
   </text>
-  <text x="872" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">vs. 40 traps &amp; 1,792 B in Safe Rust (-O3)</text>
+  <text x="896" y="148" font-family="Inter, DejaVu Sans, sans-serif" font-size="11.2" fill="#7D899C">0.998x C++ __restrict__ · 0.995x Rust Opt · 0 unsafe</text>
 
-  <line x1="52" y1="166" x2="1188" y2="166" stroke="#1C2230" stroke-width="1"/>
+  <line x1="52" y1="166" x2="1228" y2="166" stroke="#1C2230" stroke-width="1"/>
 
-  <text x="52" y="196" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Speedup over Safe Rust Baseline (log2 scale, 1.00x = 0 origin, longer = faster)</text>
-  <rect x="742" y="187" width="10" height="10" rx="2.5" fill="#F43F5E"/>
-  <text x="757" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">Blood auto (IRAM/Flash)</text>
-  <rect x="908" y="187" width="10" height="10" rx="2.5" fill="#EAB308"/>
-  <text x="923" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">Rust Opt (IRAM)</text>
-  <rect x="1032" y="187" width="10" height="10" rx="2.5" fill="#38BDF8"/>
-  <text x="1047" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">C++20 (__restrict__ IRAM)</text>
-  <line x1="248.0" y1="214" x2="248.0" y2="636" stroke="#475569" stroke-width="1.5"/>
-  <text x="248.0" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1">1.0x</text>
-  <line x1="427.3" y1="214" x2="427.3" y2="636" stroke="#161B26" stroke-width="1"/>
-  <text x="427.3" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.25x</text>
-  <line x1="573.8" y1="214" x2="573.8" y2="636" stroke="#161B26" stroke-width="1"/>
-  <text x="573.8" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.5x</text>
-  <line x1="805.0" y1="214" x2="805.0" y2="636" stroke="#161B26" stroke-width="1"/>
-  <text x="805.0" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.0x</text>
-  <line x1="984.3" y1="214" x2="984.3" y2="636" stroke="#161B26" stroke-width="1"/>
-  <text x="984.3" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.5x</text>
-  <text x="52" y="241" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FIR Q15 DSP</text>
-  <text x="52" y="257" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x512x16 taps · base 796.4k</text>
-  <rect x="248" y="224" width="723.9" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="980.9" y="234.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">2.46x · 323.5k cyc</text>
-  <rect x="1110.4" y="223.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
-  <text x="1131.4" y="233.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
-  <rect x="248" y="240" width="720.0" height="9" rx="3" fill="#EAB308"/>
-  <rect x="248" y="252" width="704.3" height="9" rx="3" fill="#38BDF8"/>
-  <line x1="52" y1="275" x2="1188" y2="275" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="300" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Cold-Cache Wake</text>
-  <text x="52" y="316" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">post I-cache inv · base 80.6k</text>
-  <rect x="248" y="283" width="476.6" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="733.6" y="293.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.81x · 44.6k cyc</text>
-  <rect x="248" y="299" width="472.5" height="9" rx="3" fill="#EAB308"/>
-  <rect x="248" y="311" width="498.3" height="9" rx="3" fill="#38BDF8"/>
-  <text x="755.3" y="319" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.86x · 43.4k cyc</text>
-  <line x1="52" y1="334" x2="1188" y2="334" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="359" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Telemetry Parse</text>
-  <text x="52" y="375" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">20x64 frames · base 299.2k</text>
-  <rect x="248" y="342" width="386.5" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="643.5" y="352.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.62x · 185.0k cyc</text>
-  <rect x="248" y="358" width="443.8" height="9" rx="3" fill="#EAB308"/>
-  <text x="700.8" y="366" font-family="FiraCode Nerd Font, monospace" font-size="9.5" fill="#FDE047">1.74x</text>
-  <rect x="248" y="370" width="538.0" height="9" rx="3" fill="#38BDF8"/>
-  <text x="795.0" y="378" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.95x · 153.2k cyc</text>
-  <line x1="52" y1="393" x2="1188" y2="393" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="418" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FNV-1a 4 KB</text>
-  <text x="52" y="434" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">20x4 KB hash · base 657.3k</text>
-  <rect x="248" y="401" width="232.9" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="489.9" y="411.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.34x · 491.9k cyc</text>
-  <rect x="619.4" y="400.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
-  <text x="640.4" y="410.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
-  <rect x="248" y="417" width="107.3" height="9" rx="3" fill="#EAB308"/>
-  <text x="364.3" y="425" font-family="FiraCode Nerd Font, monospace" font-size="9.5" fill="#FDE047">1.14x</text>
-  <rect x="248" y="429" width="231.2" height="9" rx="3" fill="#38BDF8"/>
-  <line x1="52" y1="452" x2="1188" y2="452" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="477" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">CRC-32 Slice</text>
-  <text x="52" y="493" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x4 KB · base 493.3k</text>
-  <rect x="248" y="460" width="72.4" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="329.4" y="470.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.09x · 450.8k cyc</text>
-  <rect x="458.9" y="459.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
-  <text x="479.9" y="469.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
-  <rect x="248" y="476" width="67.3" height="9" rx="3" fill="#EAB308"/>
-  <rect x="248" y="488" width="67.0" height="9" rx="3" fill="#38BDF8"/>
-  <line x1="52" y1="511" x2="1188" y2="511" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="536" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">State Machine (Warm)</text>
-  <text x="52" y="552" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x128 pkts · base 437.7k</text>
-  <rect x="248" y="519" width="14.8" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="271.8" y="529.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.02x · 429.7k cyc</text>
-  <rect x="248" y="535" width="6.1" height="9" rx="3" fill="#EAB308"/>
-  <rect x="248" y="547" width="29.5" height="9" rx="3" fill="#38BDF8"/>
-  <text x="286.5" y="555" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.04x · 421.9k cyc</text>
-  <line x1="52" y1="570" x2="1188" y2="570" stroke="#131823" stroke-width="1"/>
-  <text x="52" y="595" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">MMIO GPIO Burst</text>
-  <text x="52" y="611" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10k reg writes · base 360.5k</text>
-  <rect x="248" y="578" width="3.0" height="13" rx="3" fill="url(#bloodGrad)"/>
-  <text x="260.0" y="588.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.00x · 360.1k cyc</text>
-  <rect x="248" y="594" width="3.0" height="9" rx="3" fill="#EAB308"/>
-  <rect x="248" y="606" width="3.0" height="9" rx="3" fill="#38BDF8"/>
-  <line x1="52" y1="676" x2="1188" y2="676" stroke="#1C2230" stroke-width="1"/>
-  <text x="52" y="700" font-family="FiraCode Nerd Font, monospace" font-size="10.8" fill="#7D899C">
-    <tspan fill="#FB7185" font-weight="600">vs. Tuned IRAM:</tspan> 1.02x vs. Rust Opt · 0.97x vs. C++20 __restrict__ · 0 B static .bss · All 7 checksums bit-exact
+  <text x="52" y="196" font-family="Inter, DejaVu Sans, sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Speedup over Safe Rust Baseline (log2 scale, 1.00x = origin, longer = faster)</text>
+  <rect x="582" y="187" width="10" height="10" rx="2.5" fill="#F43F5E"/>
+  <text x="597" y="196" font-family="Inter, DejaVu Sans, sans-serif" font-size="11" font-weight="500" fill="#CBD5E1">Blood auto (Auto IRAM)</text>
+  <rect x="744" y="187" width="10" height="10" rx="2.5" fill="#818CF8"/>
+  <text x="759" y="196" font-family="Inter, DejaVu Sans, sans-serif" font-size="11" font-weight="500" fill="#CBD5E1">C++20 idiomatic (Flash)</text>
+  <rect x="906" y="187" width="10" height="10" rx="2.5" fill="#EAB308"/>
+  <text x="921" y="196" font-family="Inter, DejaVu Sans, sans-serif" font-size="11" font-weight="500" fill="#CBD5E1">Rust Opt (Manual IRAM)</text>
+  <rect x="1068" y="187" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  <text x="1083" y="196" font-family="Inter, DejaVu Sans, sans-serif" font-size="11" font-weight="500" fill="#CBD5E1">C++20 (__restrict__ IRAM)</text>
+  <line x1="248.0" y1="214" x2="248.0" y2="658" stroke="#475569" stroke-width="1.5"/>
+  <text x="248.0" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1">1.0x</text>
+  <line x1="410.3" y1="214" x2="410.3" y2="658" stroke="#161B26" stroke-width="1"/>
+  <text x="410.3" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.25x</text>
+  <line x1="542.9" y1="214" x2="542.9" y2="658" stroke="#161B26" stroke-width="1"/>
+  <text x="542.9" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.5x</text>
+  <line x1="752.1" y1="214" x2="752.1" y2="658" stroke="#161B26" stroke-width="1"/>
+  <text x="752.1" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.0x</text>
+  <line x1="914.4" y1="214" x2="914.4" y2="658" stroke="#161B26" stroke-width="1"/>
+  <text x="914.4" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.5x</text>
+  <line x1="1047.0" y1="214" x2="1047.0" y2="658" stroke="#161B26" stroke-width="1"/>
+  <text x="1047.0" y="677" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" font-weight="400" fill="#64748B">3.0x</text>
+  <text x="52" y="245" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FIR Q15 DSP</text>
+  <text x="52" y="262" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">10x512x16 taps · base 784.4k</text>
+  <rect x="248" y="224.0" width="769.8" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="1026.8" y="234.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">2.88x · 272.2k cyc</text>
+  <rect x="248" y="240.0" width="575.0" height="8.5" rx="3" fill="#818CF8"/>
+  <text x="831.0" y="247.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" fill="#A5B4FC">2.20x · 355.8k</text>
+  <rect x="248" y="251.5" width="765.3" height="8.5" rx="3" fill="#EAB308"/>
+  <rect x="248" y="263.0" width="775.7" height="8.5" rx="3" fill="#38BDF8"/>
+  <text x="1031.7" y="270.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" font-weight="600" fill="#7DD3FC">2.91x · 270.0k cyc</text>
+  <line x1="52" y1="287" x2="1228" y2="287" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="317" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Cold-Cache Wake</text>
+  <text x="52" y="334" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">post I-cache inv · base 79.7k</text>
+  <rect x="248" y="296.0" width="451.8" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="708.8" y="306.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.86x · 42.8k cyc</text>
+  <rect x="248" y="312.0" width="14.3" height="8.5" rx="3" fill="#818CF8"/>
+  <text x="270.3" y="319.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" fill="#A5B4FC">1.02x · 78.1k</text>
+  <rect x="248" y="323.5" width="452.7" height="8.5" rx="3" fill="#EAB308"/>
+  <text x="708.7" y="331.0" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" font-weight="600" fill="#FDE047">1.86x · 42.8k cyc</text>
+  <rect x="248" y="335.0" width="449.4" height="8.5" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="359" x2="1228" y2="359" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="389" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FNV-1a 4 KB</text>
+  <text x="52" y="406" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">20x4 KB hash · base 575.2k</text>
+  <rect x="248" y="368.0" width="246.2" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="503.2" y="378.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.40x · 410.0k cyc</text>
+  <rect x="626.3" y="367.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="647.3" y="377.7" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="384.0" width="3.0" height="8.5" rx="3" fill="#818CF8"/>
+  <text x="259.0" y="391.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" fill="#A5B4FC">1.00x · 574.3k</text>
+  <rect x="248" y="395.5" width="243.9" height="8.5" rx="3" fill="#EAB308"/>
+  <rect x="248" y="407.0" width="244.4" height="8.5" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="431" x2="1228" y2="431" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="461" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Telemetry Parse</text>
+  <text x="52" y="478" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">20x64 frames · base 149.7k</text>
+  <rect x="248" y="440.0" width="102.2" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="359.2" y="450.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.15x · 130.1k cyc</text>
+  <rect x="482.3" y="439.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="503.3" y="449.7" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="456.0" width="93.5" height="8.5" rx="3" fill="#818CF8"/>
+  <rect x="248" y="467.5" width="72.9" height="8.5" rx="3" fill="#EAB308"/>
+  <rect x="248" y="479.0" width="62.3" height="8.5" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="503" x2="1228" y2="503" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="533" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">CRC-32 Slice</text>
+  <text x="52" y="550" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">10x4 KB · base 493.4k</text>
+  <rect x="248" y="512.0" width="65.6" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="322.6" y="522.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.09x · 450.9k cyc</text>
+  <rect x="248" y="528.0" width="63.2" height="8.5" rx="3" fill="#818CF8"/>
+  <rect x="248" y="539.5" width="124.2" height="8.5" rx="3" fill="#EAB308"/>
+  <rect x="248" y="551.0" width="124.2" height="8.5" rx="3" fill="#38BDF8"/>
+  <text x="380.2" y="558.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.5" font-weight="600" fill="#7DD3FC">1.19x · 415.9k cyc</text>
+  <line x1="52" y1="575" x2="1228" y2="575" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="605" font-family="Inter, DejaVu Sans, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">State Machine (Warm)</text>
+  <text x="52" y="622" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.2" fill="#64748B">10x128 pkts · base 425.9k</text>
+  <rect x="248" y="584.0" width="24.2" height="13.0" rx="3" fill="url(#bloodGrad)"/>
+  <text x="281.2" y="594.5" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.03x · 412.0k cyc</text>
+  <rect x="404.3" y="583.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="425.3" y="593.7" text-anchor="middle" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="600.0" width="11.9" height="8.5" rx="3" fill="#818CF8"/>
+  <rect x="248" y="611.5" width="23.1" height="8.5" rx="3" fill="#EAB308"/>
+  <rect x="248" y="623.0" width="14.0" height="8.5" rx="3" fill="#38BDF8"/>
+  <rect x="52.0" y="696" width="283.5" height="56" rx="7" fill="#0F131C" stroke="#1E2636" stroke-width="1"/>
+  <text x="66.0" y="714" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.2" font-weight="600" fill="#64748B">.FLASH.RODATA (+APPDESC)</text>
+  <text x="66.0" y="732" font-family="Inter, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#FDA4AF">752 B</text>
+  <text x="66.0" y="745" font-family="Inter, DejaVu Sans, sans-serif" font-size="9.6" fill="#94A3B8">vs 1,648 B C++ · 1,792 B Rust (2.4x smaller)</text>
+  <rect x="349.5" y="696" width="283.5" height="56" rx="7" fill="#0F131C" stroke="#1E2636" stroke-width="1"/>
+  <text x="363.5" y="714" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.2" font-weight="600" fill="#64748B">INNER KERNEL BOUNDS TRAPS</text>
+  <text x="363.5" y="732" font-family="Inter, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#FDA4AF">0 inner</text>
+  <text x="363.5" y="745" font-family="Inter, DejaVu Sans, sans-serif" font-size="9.6" fill="#94A3B8">vs 3 in Rust -O3 (3 entry requires, 0 unsafe)</text>
+  <rect x="647.0" y="696" width="283.5" height="56" rx="7" fill="#0F131C" stroke="#1E2636" stroke-width="1"/>
+  <text x="661.0" y="714" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.2" font-weight="600" fill="#64748B">STATIC .DRAM0.BSS</text>
+  <text x="661.0" y="732" font-family="Inter, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#FDA4AF">0 B</text>
+  <text x="661.0" y="745" font-family="Inter, DejaVu Sans, sans-serif" font-size="9.6" fill="#94A3B8">stack buffers vs 13,504 B C++ / Rust</text>
+  <rect x="944.5" y="696" width="283.5" height="56" rx="7" fill="#0F131C" stroke="#1E2636" stroke-width="1"/>
+  <text x="958.5" y="714" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="9.2" font-weight="600" fill="#64748B">MMIO GPIO BURST (10K APB)</text>
+  <text x="958.5" y="732" font-family="Inter, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#FDA4AF">360.1k cyc</text>
+  <text x="958.5" y="745" font-family="Inter, DejaVu Sans, sans-serif" font-size="9.6" fill="#94A3B8">vs 360.0k C++ volatile (0-cyc overhead)</text>
+  <line x1="52" y1="768" x2="1228" y2="768" stroke="#1C2230" stroke-width="1"/>
+  <text x="52" y="791" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="10.5" fill="#7D899C">
+    <tspan fill="#FB7185" font-weight="600">Fairness:</tspan> Identical algorithms · Symmetric RV32IMAC tuning (sifive-e31, 4B loop align, post-RA sched) · All 7 checksums bit-exact
   </text>
-  <text x="1188" y="700" text-anchor="end" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="600" fill="#CBD5E1">github.com/nskier/blood-esp</text>
+  <text x="1228" y="791" text-anchor="end" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11" font-weight="600" fill="#CBD5E1">github.com/nskier/blood-esp</text>
 </svg>
 
 </body>

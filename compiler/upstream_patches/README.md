@@ -7,7 +7,7 @@ These patches target upstream [`anomalyco/blood`](https://github.com/anomalyco/b
 - **Repository:** `https://github.com/anomalyco/blood.git`
 - **Branch:** `dev`
 - **Base Commit SHA:** `1e05ab6258cac855380ffc7f9d82e50a4030312d` (`fix(metrics): use log1p/expm1 for close exponential_buckets_range bounds (#8234)`)
-- **Verified Toolchain:** `blood 0.0.24 (store vintage #e480e909)` + `llc` (LLVM 23.1.8 with `riscv32` backend)
+- **Verified Toolchain:** `blood 0.0.25 (store vintage #e480e909)` + `llc` (LLVM 23.1.8 with `riscv32` backend)
 - **Clean Apply Verified:** Both patches verified via `git apply --check` in order on a clean detached worktree at `1e05ab62`.
 - **Remaining Follow-Ups (intentionally out of scope of this 2-patch series):**
   - Disabling `thread_local` / `@llvm.threadlocal.address.p0` across all 19 shard-emission files for single-core MCUs without startup `.tdata`/`.tbss` initialization (currently emits plain `thread_local`, which LLVM 23 lowers cleanly to local-exec `tp`-relative addressing).
@@ -45,7 +45,7 @@ git am /path/to/blood-esp/compiler/upstream_patches/0002-embedded-freestanding-r
 
 ## Verification Results
 
-Run inside the patched `anomalyco/blood` checkout (`1e05ab62`) with `blood 0.0.24`:
+Run inside the patched `anomalyco/blood` checkout (`1e05ab62`) with `blood 0.0.25`:
 
 ```text
 $ blood check compiler/emit/libllvm.blood && blood check compiler/llvm/runtime/embedded.blood

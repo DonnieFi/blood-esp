@@ -2,7 +2,7 @@
 
 Bare-metal ESP32-C6 (RISC-V RV32IMAC) toolchain, Peripheral Access Crate, HAL, and hardware benchmarks for [Blood](https://github.com/anomalyco/blood).
 
-Firmware runs bare-metal without ESP-IDF or FreeRTOS (loaded by the board's existing ESP32-C6 second-stage bootloader at `0x0`) and builds with stock Blood `0.0.23` or `0.0.24` (no compiler fork required). The build pipeline compiles Blood through its normal frontend, ownership checker, linear-type verifier, and BIR static prover, then retargets the 32-bit freestanding LLVM IR to `riscv32-unknown-none-elf` with full LTO, ABI/intrinsic verification, and automatic Hot-IRAM (`-O3`) / Cold-Flash (`-Oz`) placement.
+Firmware runs bare-metal without ESP-IDF or FreeRTOS (loaded by the board's existing ESP32-C6 second-stage bootloader at `0x0`) and builds with stock Blood `0.0.25` (no compiler fork required). The build pipeline compiles Blood through its normal frontend, ownership checker, linear-type verifier, and BIR static prover, then retargets the 32-bit freestanding LLVM IR to `riscv32-unknown-none-elf` with full LTO, ABI/intrinsic verification, and automatic Hot-IRAM (`-O3`) / Cold-Flash (`-Oz`) placement.
 
 ## Packages and tools
 
@@ -52,7 +52,7 @@ Forgetting `tx` without calling `wait_complete(move tx)` or `cancel(move tx)` fa
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `0.0.23` or `0.0.24`
+- [Blood](https://github.com/anomalyco/blood) `0.0.25`
 - Clang and LLVM tools (`clang`, `llvm-link`, `llvm-dis`, `opt`, `llc`, `llvm-size`, `llvm-objdump`) with the RISC-V backend enabled
 - `ld.lld` or `rust-lld`
 - `esptool` (for generating flashable `.bin` images and flashing) and Python 3.10+
@@ -128,7 +128,7 @@ python3 bench/generate_report.py
 
 ## Upstream compiler patches
 
-[`compiler/upstream_patches/`](compiler/upstream_patches/) contains tested patches originally developed against `anomalyco/blood` (`dev` @ `856bb9c1`, 36/36 upstream compiler tests passing) adding native `riscv32imc`/`riscv32imac`/`riscv32imafc` targets, `TargetRuntime.EmbeddedFreestanding`, and compact RV32C alignment, alongside four design notes in [`docs/upstream-rfcs/`](docs/upstream-rfcs/). See [`compiler/upstream_patches/README.md`](compiler/upstream_patches/README.md) for the rebase note on `v0.0.24` (`bafc61c2`).
+[`compiler/upstream_patches/`](compiler/upstream_patches/) contains tested patches against `anomalyco/blood` (`dev` @ `1e05ab62`, 36/36 upstream compiler tests passing) adding native `riscv32imc`/`riscv32imac`/`riscv32imafc` targets, `TargetRuntime.EmbeddedFreestanding`, and compact RV32C alignment, alongside four design notes in [`docs/upstream-rfcs/`](docs/upstream-rfcs/).
 
 ## License
 

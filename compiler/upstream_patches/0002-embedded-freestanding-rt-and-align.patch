@@ -1,6 +1,6 @@
-From 6d73dfaee4fec9b7b61485ad8aead66f537e4728 Mon Sep 17 00:00:00 2001
-From: Blood ESP Upstream Engineer <blood-esp@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 23:27:36 +0300
+From e9a375abbeb412a3b760b3fe93756321ef03a500 Mon Sep 17 00:00:00 2001
+From: nskier <nickskier02@gmail.com>
+Date: Sun, 27 Dec 2026 03:07:24 +0300
 Subject: [PATCH 2/2] llvm: add embedded freestanding runtime and RVC align 2
  loop placement
 
@@ -13,26 +13,29 @@ When targeting bare-metal embedded RISC-V32 targets (ESP32-C3/C6/P4):
 - Enable compact freestanding trap sites (@__blood_trap_*_id) for all
   freestanding targets in Release mode.
 - Add compiler/llvm/runtime/embedded.blood emitting a minimal bare-metal
-  freestanding runtime (~144 B static state, zero 202 KiB host slab cache,
-  zero WASI/POSIX libc assumptions, zero align 64) routing all traps to
-  external board hook @__blood_embedded_trap(i32 kind, i32 fn_id, i32 expr_id).
+  freestanding runtime (~124 B static state, normalized triple
+  riscv32-unknown-none-elf, default ISA target-features, frame-pointer=none,
+  alignment-honoring aligned_alloc/free, zero 202 KiB host slab cache, zero
+  WASI/POSIX libc assumptions, zero align 64) routing all traps to external
+  board hook @__blood_embedded_trap(i32 kind, i32 fn_id, i32 expr_id).
 - Add compiler/llvm/llvm_riscv32_tests.blood covering target profiles,
-  CAbi.RiscVIlp32 aggregate classification, IR emission, embedded runtime,
-  and live llc RV32IMAC object compilation.
+  Clang-23-verified CAbi.RiscVIlp32 aggregate rules (0..12 B), IR emission,
+  embedded runtime invariants, and native llc -O2 -filetype=obj compilation
+  with zero -mtriple or -mattr overrides.
 ---
  compiler/llvm/body/wasm.blood           |   4 +-
  compiler/llvm/ffi/trampoline_emit.blood |   2 +-
- compiler/llvm/ir.blood                  |  44 ++++-
- compiler/llvm/llvm_riscv32_tests.blood  | 212 ++++++++++++++++++++++
+ compiler/llvm/ir.blood                  |  44 +++-
+ compiler/llvm/llvm_riscv32_tests.blood  | 267 ++++++++++++++++++++++++
  compiler/llvm/llvm_unit_rt.blood        |   2 +
- compiler/llvm/runtime/embedded.blood    | 224 ++++++++++++++++++++++++
+ compiler/llvm/runtime/embedded.blood    | 242 +++++++++++++++++++++
  compiler/llvm/unit/export.blood         |   2 +-
- 7 files changed, 477 insertions(+), 13 deletions(-)
+ 7 files changed, 550 insertions(+), 13 deletions(-)
  create mode 100644 compiler/llvm/llvm_riscv32_tests.blood
  create mode 100644 compiler/llvm/runtime/embedded.blood
 
 diff --git a/compiler/llvm/body/wasm.blood b/compiler/llvm/body/wasm.blood
-index 253ad75..39df212 100644
+index 7ed499a..fd498a4 100644
 --- a/compiler/llvm/body/wasm.blood
 +++ b/compiler/llvm/body/wasm.blood
 @@ -2,9 +2,9 @@
@@ -46,9 +49,9 @@ index 253ad75..39df212 100644
 +    target_is_freestanding(target) && mode is LocateMode.Off
  }
  
- priv struct WasmCompactSite { fn_id: u32, tag: u32, expr_text: str }
+ /// Whether `t` emits freestanding wasm32 compact trap sites (`strip_blame` takes precedence).
 diff --git a/compiler/llvm/ffi/trampoline_emit.blood b/compiler/llvm/ffi/trampoline_emit.blood
-index a381e6f..345eef7 100644
+index 4088003..9c80a02 100644
 --- a/compiler/llvm/ffi/trampoline_emit.blood
 +++ b/compiler/llvm/ffi/trampoline_emit.blood
 @@ -375,7 +375,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo,
@@ -61,7 +64,7 @@ index a381e6f..345eef7 100644
      if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
      push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
 diff --git a/compiler/llvm/ir.blood b/compiler/llvm/ir.blood
-index 0daf44e..246eca4 100644
+index 1926c48..59fe734 100644
 --- a/compiler/llvm/ir.blood
 +++ b/compiler/llvm/ir.blood
 @@ -74,15 +74,16 @@ priv fn push_ir_placement(mut out: str, placement: FnPlacement, cold: bool) {
@@ -148,7 +151,7 @@ index 0daf44e..246eca4 100644
  /// A declaration of `sym` its writer states: a compiler-owned runtime function or intrinsic
  /// ([[DeclKind.RuntimeFn]]), a user `extern` function ([[DeclKind.UserFn]]), an `@c_symbol`
  /// address placeholder ([[DeclKind.SymbolAddr]]), or an external global
-@@ -947,9 +973,9 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
+@@ -948,9 +974,9 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
          let kind = tag & 3u64
          let idx = tag >> 2u64
          if kind == 1u64 {
@@ -162,19 +165,21 @@ index 0daf44e..246eca4 100644
          }
 diff --git a/compiler/llvm/llvm_riscv32_tests.blood b/compiler/llvm/llvm_riscv32_tests.blood
 new file mode 100644
-index 0000000..3932b52
+index 0000000..c12ff53
 --- /dev/null
 +++ b/compiler/llvm/llvm_riscv32_tests.blood
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,267 @@
 +/// Bare-metal RISC-V32 (ESP32-C3 / ESP32-C6 / ESP32-P4) compiler & LLVM IR tests:
-+/// - Target profile, triple/alias parsing, datalayout, PtrWidth.B32, CAbi.RiscVIlp32,
-+///   TargetRuntime.EmbeddedFreestanding, and RV32 volatile width rules
++/// - Target profile, triple/alias parsing, normalized LLVM triple (`riscv32-unknown-none-elf`),
++///   default ISA features (`+m,+c`, `+m,+a,+c`, `+m,+a,+f,+c`), datalayout, `PtrWidth.B32`,
++///   `CAbi.RiscVIlp32`, `TargetRuntime.EmbeddedFreestanding`, and RV32 volatile width rules
++/// - Clang-23-verified RISC-V ILP32 aggregate classification across 0..12 B
 +/// - Loop alignment (`align 2` for RVC density on embedded RISC-V32, zero `align 64` bloat,
-+///   while host x86-64/AArch64 retain `align 64`)
++///   `"frame-pointer"="none"`, no guard-page stack probes, while host x86-64 retains `align 64`)
 +/// - Compact freestanding trap sites (`@__blood_trap_*_id`) and compact blame IDs
 +/// - Minimal embedded freestanding runtime (`unit_rt_ir`): calls external `@__blood_embedded_trap`,
-+///   omits 202 KiB host slab cache and WASI/POSIX libc assumptions
-+/// - Live `llc` RISC-V32 object compilation gate when `llc` is installed.
++///   honors alignment via `aligned_alloc`, omits 202 KiB host slab cache and WASI/POSIX libc
++/// - Live `llc -O2 -filetype=obj` gate with NO `-mtriple` or `-mattr` CLI override.
 +namespace compiler;
 +
 +priv fn rv32_find_llc() -> str needs { std.os.Libc } {
@@ -184,19 +189,21 @@ index 0000000..3932b52
 +    ""
 +}
 +
-+priv fn rv32_judge_llc(llc: str, triple: str, mattr: str, what: str, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
++/// Compile emitted IR directly with `llc -O2 -filetype=obj` using ONLY the module's own
++/// `target triple` and `"target-features"` (no `-mtriple` or `-mattr` CLI override).
++priv fn rv32_judge_llc_native(llc: str, what: str, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
 +    let dir = std.os.temp_dir("/tmp", "blood-rv32-judge")?
 +    defer { std.os.remove_all(dir) ?? () }
 +    let in_path = "$dir/$what.ll"
 +    let out_path = "$dir/$what.o"
 +    shard_test_write(in_path.clone(), ir)?
 +    let cmd = std.sys.command(llc)
-+    for a in ["-mtriple=$triple", "-mattr=$mattr", "-O2", "-filetype=obj", in_path, "-o", out_path] {
++    for a in ["-O2", "-filetype=obj", in_path, "-o", out_path] {
 +        std.sys.arg(mut cmd, a)
 +    }
 +    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
 +    if !(out.status is std.sys.Exit.Code { code: 0 }) {
-+        std.os.print("riscv32 llc ($triple $mattr) rejected $what:\n${out.stderr}\n")?
++        std.os.print("riscv32 llc rejected $what:\n${out.stderr}\n")?
 +        fail std.sys.Nonzero { output: out }
 +    }
 +}
@@ -256,14 +263,14 @@ index 0000000..3932b52
 +    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
 +}
 +
-+test "RISC-V32 bare-metal targets parse triples and aliases with exact datalayout, ABI, and runtime contract" {
-+    let rows: Vec<(str, str, LlvmTarget, TargetId)> = [
-+        ("esp32c3", "riscv32imc-unknown-none-elf", LlvmTarget.RiscV32Imc, TargetId.RiscV32Imc),
-+        ("esp32c6", "riscv32imac-unknown-none-elf", LlvmTarget.RiscV32Imac, TargetId.RiscV32Imac),
-+        ("esp32p4", "riscv32imafc-unknown-none-elf", LlvmTarget.RiscV32Imafc, TargetId.RiscV32Imafc),
++test "RISC-V32 bare-metal targets parse triples and aliases with exact datalayout, LLVM triple, features, ABI, and runtime contract" {
++    let rows: Vec<(str, str, str, LlvmTarget, TargetId)> = [
++        ("esp32c3", "riscv32imc-unknown-none-elf", "+m,+c", LlvmTarget.RiscV32Imc, TargetId.RiscV32Imc),
++        ("esp32c6", "riscv32imac-unknown-none-elf", "+m,+a,+c", LlvmTarget.RiscV32Imac, TargetId.RiscV32Imac),
++        ("esp32p4", "riscv32imafc-unknown-none-elf", "+m,+a,+f,+c", LlvmTarget.RiscV32Imafc, TargetId.RiscV32Imafc),
 +    ]
 +    for row in rows {
-+        let (alias, triple, lt, tid) = row
++        let (alias, triple, feats, lt, tid) = row
 +        let p = target_profile(lt)
 +        assert p.arch == TargetArch.RiscV32 && p.arch.llvm_name() == "riscv32"
 +        assert p.os == TargetOsKind.BareMetal && p.ptr_width == PtrWidth.B32
@@ -273,6 +280,8 @@ index 0000000..3932b52
 +        assert p.is_freestanding() && p.is_embedded_freestanding()
 +        assert !p.is_wasm() && !p.is_darwin() && !p.is_windows()
 +        assert p.spelling() == alias && p.triple() == triple
++        assert p.llvm_triple() == "riscv32-unknown-none-elf"
++        assert p.llvm_default_features() == feats
 +        assert target_from_name_or_triple(alias) == Option.Some(ParsedTarget { target: lt, env: ParsedEnv.Elf })
 +        assert target_from_triple(triple) == Option.Some(lt)
 +        assert shard_layout(lt) == "e-m:e-p:32:32-i64:64-n32-S128"
@@ -289,41 +298,73 @@ index 0000000..3932b52
 +    assert target_from_triple("riscv32-apple-darwin") is Option.None
 +}
 +
-+test "CAbi.RiscVIlp32 classifies aggregates by XLEN=32 register rules" {
++test "CAbi.RiscVIlp32 matches Clang 23 XLEN=32 register rules across 0..12 bytes" {
 +    let m = empty_module()
-+    m.refs = [tlayout(0x501), tlayout(0x502), tlayout(0x503), tlayout(0x504), tlayout(0x505)]
++    m.refs = [
++        tlayout(0x501), tlayout(0x502), tlayout(0x503), tlayout(0x504), tlayout(0x505),
++        tlayout(0x506), tlayout(0x507), tlayout(0x508), tlayout(0x509), tlayout(0x50A),
++        tlayout(0x50B), tlayout(0x50C),
++    ]
 +    m.types = [
-+        ty_scalar(BirScalar.U8),
-+        ty_scalar(BirScalar.U32),
-+        ty_scalar(BirScalar.U64),
-+        BirTypeNode.Struct { def: 0 }, // 0 B
-+        BirTypeNode.Struct { def: 1 }, // 4 B
-+        BirTypeNode.Struct { def: 2 }, // 8 B align 4 -> [2 x i32]
-+        BirTypeNode.Struct { def: 3 }, // 8 B align 8 -> i64
-+        BirTypeNode.Struct { def: 4 }, // 12 B -> Memory (sret)
++        ty_scalar(BirScalar.U8),       // 0
++        ty_scalar(BirScalar.U32),      // 1
++        ty_scalar(BirScalar.U64),      // 2
++        BirTypeNode.Struct { def: 0 }, // 3: 0 B
++        BirTypeNode.Struct { def: 1 }, // 4: 1 B -> i8
++        BirTypeNode.Struct { def: 2 }, // 5: 2 B -> i16
++        BirTypeNode.Struct { def: 3 }, // 6: 3 B -> i24
++        BirTypeNode.Struct { def: 4 }, // 7: 4 B -> i32
++        BirTypeNode.Struct { def: 5 }, // 8: 5 B -> [2 x i32]
++        BirTypeNode.Struct { def: 6 }, // 9: 6 B -> [2 x i32]
++        BirTypeNode.Struct { def: 7 }, // 10: 7 B -> [2 x i32]
++        BirTypeNode.Struct { def: 8 }, // 11: 8 B align 4 -> [2 x i32]
++        BirTypeNode.Struct { def: 9 }, // 12: 8 B align 8 -> i64
++        BirTypeNode.Struct { def: 10 }, // 13: 9 B -> Memory (sret)
++        BirTypeNode.Struct { def: 11 }, // 14: 12 B -> Memory (sret)
 +    ]
 +    m.structs = [
 +        BirStructDef { def: 0, fields: [], field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
-+        BirStructDef { def: 1, fields: fields([("a", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
-+        BirStructDef { def: 2, fields: fields([("a", 1u32), ("b", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
-+        BirStructDef { def: 3, fields: fields([("a", 2u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
-+        BirStructDef { def: 4, fields: fields([("a", 1u32), ("b", 1u32), ("c", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 1, fields: fields([("a", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 2, fields: fields([("a", 0u32), ("b", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 3, fields: fields([("a", 0u32), ("b", 0u32), ("c", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 4, fields: fields([("a", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 5, fields: fields([("a", 0u32), ("b", 0u32), ("c", 0u32), ("d", 0u32), ("e", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 6, fields: fields([("a", 0u32), ("b", 0u32), ("c", 0u32), ("d", 0u32), ("e", 0u32), ("f", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 7, fields: fields([("a", 0u32), ("b", 0u32), ("c", 0u32), ("d", 0u32), ("e", 0u32), ("f", 0u32), ("g", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 8, fields: fields([("a", 1u32), ("b", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 9, fields: fields([("a", 2u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 10, fields: fields([("a", 0u32), ("b", 0u32), ("c", 0u32), ("d", 0u32), ("e", 0u32), ("f", 0u32), ("g", 0u32), ("h", 0u32), ("i", 0u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
++        BirStructDef { def: 11, fields: fields([("a", 1u32), ("b", 1u32), ("c", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
 +    ]
-+    m.struct_order = [0, 1, 2, 3, 4]
++    m.struct_order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 +    let memo = emit_memo_for(m, LlvmTarget.RiscV32Imac)
 +    let a0 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 0)?
-+    let a4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 1)?
-+    let a8_4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 2)?
-+    let a8_8 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 3)?
-+    let a12 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 4)?
++    let a1 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 1)?
++    let a2 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 2)?
++    let a3 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 3)?
++    let a4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 4)?
++    let a5 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 5)?
++    let a6 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 6)?
++    let a7 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 7)?
++    let a8_4 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 8)?
++    let a8_8 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 9)?
++    let a9 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 10)?
++    let a12 = c_aggregate(m, mut memo, LlvmTarget.RiscV32Imac, 11)?
 +    assert a0.pass is CPass.ZeroSized && a0.ty == "void"
++    assert a1.pass is CPass.Scalar && a1.ty == "i8" && a1.regs == 1
++    assert a2.pass is CPass.Scalar && a2.ty == "i16" && a2.regs == 2
++    assert a3.pass is CPass.Scalar && a3.ty == "i24" && a3.regs == 3
 +    assert a4.pass is CPass.Scalar && a4.ty == "i32" && a4.regs == 4
++    assert a5.pass is CPass.Scalar && a5.ty == "[2 x i32]" && a5.regs == 8
++    assert a6.pass is CPass.Scalar && a6.ty == "[2 x i32]" && a6.regs == 8
++    assert a7.pass is CPass.Scalar && a7.ty == "[2 x i32]" && a7.regs == 8
 +    assert a8_4.pass is CPass.Scalar && a8_4.ty == "[2 x i32]" && a8_4.regs == 8
 +    assert a8_8.pass is CPass.Scalar && a8_8.ty == "i64" && a8_8.regs == 8
++    assert a9.pass is CPass.Memory && a9.ty == "ptr" && a9.regs == 0
 +    assert a12.pass is CPass.Memory && a12.ty == "ptr" && a12.regs == 0
 +}
 +
-+test "RISC-V32 IR emission uses align 2 for loops, omits align 64 bloat, compacts traps, and preserves x86-64 align 64" {
++test "RISC-V32 IR emission uses normalized triple, ISA features, frame-pointer=none, align 2 for loops, compact traps, and preserves x86-64 align 64" {
 +    assert loop_align_for(LlvmTarget.RiscV32Imac, true) == "align 2 "
 +    assert loop_align_for(LlvmTarget.RiscV32Imac, false) == ""
 +    assert loop_align_for(LlvmTarget.X86_64Linux, true) == "align 64 "
@@ -333,7 +374,10 @@ index 0000000..3932b52
 +    let u_rv = fixture_unit_input(wire.clone(), 0, StepCount.Off, false)?
 +    let ir_rv = emit_fn_shard([u_rv], ShardConfig { target: "riscv32imac-unknown-none-elf" })?
 +    assert ir_rv.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
-+    assert ir_rv.contains("target triple = \"riscv32imac-unknown-none-elf\"")
++    assert ir_rv.contains("target triple = \"riscv32-unknown-none-elf\"")
++    assert ir_rv.contains("\"target-features\"=\"+m,+a,+c\"")
++    assert ir_rv.contains("\"frame-pointer\"=\"none\"")
++    assert !ir_rv.contains("probe-stack")
 +    assert ir_rv.contains("align 2 #0")
 +    assert !ir_rv.contains("align 64")
 +    assert ir_rv.contains("@__blood_trap_integer_overflow_id(")
@@ -344,14 +388,25 @@ index 0000000..3932b52
 +    assert ir_x64.contains("align 64 #0")
 +}
 +
-+test "embedded freestanding runtime omits 202 KiB slab cache and WASI/POSIX libc, routes traps to @__blood_embedded_trap, and compiles with llc" {
-+    for triple in ["riscv32imc-unknown-none-elf", "riscv32imac-unknown-none-elf", "riscv32imafc-unknown-none-elf"] {
++test "embedded freestanding runtime omits 202 KiB slab cache and WASI/POSIX libc, honors alignment, routes traps to @__blood_embedded_trap, and compiles natively with llc" {
++    let cases: Vec<(str, str, str)> = [
++        ("riscv32imc-unknown-none-elf", "+m,+c", "esp32c3_rt"),
++        ("riscv32imac-unknown-none-elf", "+m,+a,+c", "esp32c6_rt"),
++        ("riscv32imafc-unknown-none-elf", "+m,+a,+f,+c", "esp32p4_rt"),
++    ]
++    for case in cases {
++        let (triple, feats, _) = case
 +        let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?
 +        assert rt_ir.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
-+        assert rt_ir.contains("target triple = \"$triple\"")
++        assert rt_ir.contains("target triple = \"riscv32-unknown-none-elf\"")
++        assert rt_ir.contains("\"target-features\"=\"$feats\"")
++        assert rt_ir.contains("\"frame-pointer\"=\"none\"")
 +        assert rt_ir.contains("declare void @__blood_embedded_trap(i32, i32, i32)")
++        assert rt_ir.contains("declare noalias ptr @aligned_alloc(i32, i32)")
++        assert rt_ir.contains("call ptr @aligned_alloc(i32 %a32, i32 %s32)")
 +        assert rt_ir.contains("call void @__blood_embedded_trap(i32 %kind, i32 %fn_id, i32 %expr_id)")
 +        assert rt_ir.contains("@__blood_trap_integer_overflow_id(")
++        assert rt_ir.contains("@__blood_arena_drops = ")
 +        assert rt_ir.contains("@__blood_buf_empty = hidden global [8 x i8] zeroinitializer, align 4")
 +        assert !rt_ir.contains("align 64")
 +        assert !rt_ir.contains("@__blood_buf_cache")
@@ -372,14 +427,17 @@ index 0000000..3932b52
 +            let wire = rv32_loop_wire("riscv32imac-unknown-none-elf")
 +            let u_rv = fixture_unit_input(wire, 0, StepCount.Off, false)?
 +            let shard_ir = emit_fn_shard([u_rv], ShardConfig { target: "riscv32imac-unknown-none-elf" })?
-+            let rt_ir = unit_rt_ir(RtInput { target: "riscv32imac-unknown-none-elf", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?
-+            rv32_judge_llc(llc.clone(), "riscv32-unknown-none-elf", "+m,+a,+c", "esp32c6_shard", shard_ir)?
-+            rv32_judge_llc(llc, "riscv32-unknown-none-elf", "+m,+a,+c", "esp32c6_rt", rt_ir)?
++            rv32_judge_llc_native(llc.clone(), "esp32c6_shard", shard_ir)?
++            for case in cases {
++                let (triple, _, name) = case
++                let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?
++                rv32_judge_llc_native(llc.clone(), name, rt_ir)?
++            }
 +        }
 +    }
 +}
 diff --git a/compiler/llvm/llvm_unit_rt.blood b/compiler/llvm/llvm_unit_rt.blood
-index 2f1aae0..f673f93 100644
+index 8da34a5..60d8a4f 100644
 --- a/compiler/llvm/llvm_unit_rt.blood
 +++ b/compiler/llvm/llvm_unit_rt.blood
 @@ -360,6 +360,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
@@ -393,20 +451,21 @@ index 2f1aae0..f673f93 100644
      }
 diff --git a/compiler/llvm/runtime/embedded.blood b/compiler/llvm/runtime/embedded.blood
 new file mode 100644
-index 0000000..dd724f0
+index 0000000..0adf93a
 --- /dev/null
 +++ b/compiler/llvm/runtime/embedded.blood
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,242 @@
 +/// Minimal bare-metal embedded freestanding 32-bit LLVM IR runtime (`rt.ll`).
 +///
 +/// Designed for SRAM- and flash-constrained microcontrollers (ESP32-C3/C6/P4 on RV32):
 +/// - Zero 202 KiB host buffer slab cache (`@__blood_buf_cache`), zero 1 MiB arena slabs,
 +///   zero 512 KiB L2 bitmaps, zero WASI imports, zero POSIX libc assumptions (`sigaction`,
 +///   `mmap`, `dprintf`, `printf`, `fflush`, `pthread_*`), and zero `align 64` padding bloat.
-+/// - Total static runtime state fits well under 1 KiB of RAM (~144 bytes).
++/// - Total static runtime state fits well under 1 KiB of RAM (~124 bytes).
 +/// - All traps route through compact `(kind: i32, fn_id: i32, expr_id: i32)` codes to an
 +///   external board-supplied hook `declare void @__blood_embedded_trap(i32, i32, i32)`.
-+/// - Heap allocation delegates directly to external board/BSP `malloc`/`free`/`calloc`/`realloc`.
++/// - Aligned heap allocations honor requested alignment (`>= 16` B) via standard C11
++///   `aligned_alloc`/`free` alongside board-provided `malloc`/`calloc`/`realloc`.
 +namespace compiler;
 +
 +/// Minimal bare-metal embedded runtime emission seam for `RtInput`.
@@ -431,27 +490,30 @@ index 0000000..dd724f0
 +    if !(target_ptr_width(target) is PtrWidth.B32) {
 +        fail BodyGap { reason: "embedded freestanding 32-bit runtime requires a 32-bit target, got ${rt.target}" }
 +    }
-+    let triple = target_profile(target).triple()
++    let profile = target_profile(target)
++    let triple = profile.triple()
++    let ir_triple = profile.llvm_triple()
 +    if !(target_from_name_or_triple(rt.target.trim()) is .Some(parsed) && parsed.target == target) {
 +        fail BodyGap { reason: "embedded runtime target ${triple} does not match RtInput target ${rt.target}" }
 +    }
 +    let layout = shard_layout(target)
 +    let link = rt_visibility(rt.mode)
 +    let out = str_cap_seed(16384u64, "source_filename = \"blood\"\n; Minimal embedded freestanding ${triple} runtime\n")
-+    out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
++    out.push("target datalayout = \"${layout}\"\ntarget triple = \"${ir_triple}\"\n\n")
 +    push_embedded_decls(mut out)
 +    push_embedded_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes)
 +    push_embedded_state_and_io(mut out, target, link)
 +    push_embedded_traps(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
 +    push_embedded_alloc_and_arena(mut out, link)
 +    push_freestanding_f16_libcalls(mut out, link)
-+    let suffix = target_cpu_attr_suffix(rt.target_attrs)
-+    out.push("\nattributes #0 = { nounwind \"no-builtins\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
++    let suffix = target_cpu_attr_suffix(target_effective_cpu_attrs(target, rt.target_attrs))
++    out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"none\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\"${suffix} }\n")
 +    out
 +}
 +
 +priv fn push_embedded_decls(mut out: str) {
 +    out.push("declare void @__blood_embedded_trap(i32, i32, i32) cold noreturn noinline nounwind\n")
++    out.push("declare noalias ptr @aligned_alloc(i32, i32) nounwind\n")
 +    out.push("declare noalias ptr @malloc(i32) nounwind\n")
 +    out.push("declare void @free(ptr) nounwind\n")
 +    out.push("declare noalias ptr @calloc(i32, i32) nounwind\n")
@@ -460,7 +522,7 @@ index 0000000..dd724f0
 +    out.push("${DECL_MEMCPY}\n${DECL_MEMMOVE}\n${DECL_MEMSET}\n\n")
 +}
 +
-+/// Compact static runtime globals (~144 B total, no `align 64`, no 202 KiB slab cache).
++/// Compact static runtime globals (~124 B total, no `align 64`, no 202 KiB slab cache).
 +priv fn push_embedded_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64) {
 +    let tls = rt_tls_model(mode, target)
 +    out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
@@ -581,11 +643,25 @@ index 0000000..dd724f0
 +        ("budget", ["call void @__blood_trap_heap_budget_exceeded(ptr %site) #1", "unreachable"]),
 +        ("alloc", [
 +            "%sz_z = icmp eq i64 %size, 0",
-+            "%sz = select i1 %sz_z, i64 1, i64 %size",
-+            "%s_hi = icmp ugt i64 %sz, 2147483647",
++            "%sz0 = select i1 %sz_z, i64 1, i64 %size",
++            "%al_lo = icmp ult i64 %align, 16",
++            "%al = select i1 %al_lo, i64 16, i64 %align",
++            "%al_m1 = sub i64 %al, 1",
++            "%al_pow2_bits = and i64 %al, %al_m1",
++            "%al_bad_pow2 = icmp ne i64 %al_pow2_bits, 0",
++            "%al_hi = icmp ugt i64 %al, 1073741824",
++            "%al_bad = or i1 %al_bad_pow2, %al_hi",
++            "%sz_hi = icmp ugt i64 %sz0, 1073741824",
++            "%req_bad = or i1 %al_bad, %sz_hi",
++            "br i1 %req_bad, label %fail, label %do_alloc",
++        ]),
++        ("do_alloc", [
++            "%sz_plus = add nuw i64 %sz0, %al_m1",
++            "%al_mask = xor i64 %al_m1, -1",
++            "%sz = and i64 %sz_plus, %al_mask",
++            "%a32 = trunc i64 %al to i32",
 +            "%s32 = trunc i64 %sz to i32",
-+            "%s_arg = select i1 %s_hi, i32 -1, i32 %s32",
-+            "%p = call ptr @malloc(i32 %s_arg)",
++            "%p = call ptr @aligned_alloc(i32 %a32, i32 %s32)",
 +            "%null = icmp eq ptr %p, null",
 +            "br i1 %null, label %fail, label %ok",
 +        ]),
@@ -622,7 +698,7 @@ index 0000000..dd724f0
 +    ])
 +}
 diff --git a/compiler/llvm/unit/export.blood b/compiler/llvm/unit/export.blood
-index 387e389..f93474e 100644
+index 29410bb..b061cc4 100644
 --- a/compiler/llvm/unit/export.blood
 +++ b/compiler/llvm/unit/export.blood
 @@ -1254,7 +1254,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge

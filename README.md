@@ -2,6 +2,10 @@
 
 Bare-metal ESP32-C6 (RISC-V RV32IMAC) toolchain, Peripheral Access Crate, HAL, and hardware benchmarks for [Blood](https://github.com/anomalyco/blood).
 
+<p align="center">
+  <img src="docs/blood_liquid.webp" alt="1,354-particle FLIP fluid simulation running at 100 FPS in bare-metal Blood on an ESP32-C6 with I2C OLED and accelerometer" width="520" />
+</p>
+
 Firmware runs bare-metal without ESP-IDF or FreeRTOS (loaded by the board's existing ESP32-C6 second-stage bootloader at `0x0`) and builds with stock Blood `0.0.25` (no compiler fork required). The build pipeline compiles Blood through its normal frontend, ownership checker, linear-type verifier, and BIR static prover, then retargets the 32-bit freestanding LLVM IR to `riscv32-unknown-none-elf` with full LTO, ABI/intrinsic verification, and automatic Hot-IRAM (`-O3`) / Cold-Flash (`-Oz`) placement.
 
 ## Packages and tools
@@ -102,6 +106,10 @@ python3 compiler/wifi_rt/fetch_blobs.py
 ```
 
 ## Benchmarks
+
+<p align="center">
+  <img src="results/benchmark_chart.png" alt="ESP32-C6 Hardware Benchmarks: Bare-Metal Blood vs Safe Rust and C++20" width="840" />
+</p>
 
 Comparison of Blood (`0.0.25` + `blood-esp`, `opt -passes=default<O3>` with `optsize minsize` on cold/Oz functions), Safe `no_std` Rust (`rustc 1.99.0`, `#[forbid(unsafe_code)]` on all compute bodies, `-C lto=fat` — both baseline and bounds-elided `opt-safe` + manual `.iram1.text`), and C++20 (`clang++ 23.1.8`, `-fno-exceptions -fno-rtti`, `llvm-link` + `clang -O3` bitcode LTO — both idiomatic and `__restrict__` + manual `.iram1.text`) on an ESP32-C6 (QFN40, rev v0.2, 160 MHz HP core, DIO 80 MHz Flash). All 11 binaries share the same `compiler/rt/` startup, PLL setup, linker script, and `CSR_PCCR_MACHINE` cycle counter, measured as the median of 3 hardware resets with bit-for-bit verified checksums. Full 11-variant tables, `-Oz` numbers, ELF hashes, and raw logs are in [`results/esp32c6-hardware-report.md`](results/esp32c6-hardware-report.md).
 

@@ -3,1023 +3,137 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>blood-esp — ESP32-C6 Hardware Benchmark Results</title>
+<title>blood-esp - ESP32-C6 Hardware Benchmark Results</title>
 <style>
-  :root { --bg:#0d1117; --card:#161b22; --fg:#e6edf3; --muted:#8b949e; --border:#30363d; }
-  body { font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); margin:0; padding:24px; }
-  h1 { margin:0 0 8px; font-size:22px; }
-  p.sub { margin:0 0 24px; color:var(--muted); font-size:14px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:18px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; }
-  .card h2 { margin:0 0 12px; font-size:15px; }
-  .row { display:grid; grid-template-columns:150px 1fr 90px; align-items:center; gap:8px; margin:6px 0; font-size:12px; }
-  .bar-bg { background:#21262d; height:14px; border-radius:4px; overflow:hidden; }
-  .bar { height:100%; border-radius:4px; }
-  .val { text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#07090d; padding:24px; box-sizing:border-box; }
+  svg { width:min(1240px, 100%); height:auto; border-radius:10px; box-shadow:0 20px 60px rgba(0,0,0,0.55); }
 </style>
 </head>
 <body>
-<h1>blood-esp — Physical ESP32-C6 (160 MHz RV32IMAC) Benchmark Results</h1>
-<p class="sub">Generated directly from results/raw/esp32c6_bench_results.json (cycles, lower is better).</p>
-<div id="charts" class="grid"></div>
-<script>
-const DATA = {
-  "_meta": {
-    "timestamp_utc": "2026-12-27T11:31:18Z",
-    "git_head": "7c3ab88",
-    "blood": "blood 0.0.25 (store vintage #e480e909)",
-    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-    "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-    "esptool": "esptool v5.5.0",
-    "runs": 3,
-    "runs_per_variant": 3,
-    "partial_merge": false
-  },
-  "blood_auto": {
-    "id": "blood_auto",
-    "label": "Blood auto (-O3 IRAM / -Oz Flash)",
-    "lang": "blood",
-    "expected_opt": "auto",
-    "bin_bytes": 67888,
-    "elf_sha256": "55b83e1c4b34274bbe621362f0e0f9395c2b9f2eecc406b4ff5dd35c324bfe68",
-    "bin_sha256": "ff31ff157fd3ec36ef1f38f22942e1403a8b5660be2a5939ec73374f400a98c0",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 480,
-      ".flash.pad": 64800,
-      ".flash.text": 2280,
-      ".iram1.text": 10616,
-      ".dram0.data": 0,
-      ".dram0.bss": 0,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 7,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 7,
-      "kernel_requires_trap_calls": 3,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 450846,
-      "telemetry_parse": 184984,
-      "dsp_fir_q15": 323506,
-      "mmio_gpio_burst": 360113,
-      "cold_flash_state_machine_cold": 44555,
-      "cold_flash_state_machine_warm": 429702,
-      "fnv1a_4k": 491900
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        450846,
-        450846,
-        450846
-      ],
-      "telemetry_parse": [
-        184984,
-        184984,
-        184984
-      ],
-      "dsp_fir_q15": [
-        323506,
-        323506,
-        323506
-      ],
-      "mmio_gpio_burst": [
-        360113,
-        360113,
-        360113
-      ],
-      "cold_flash_state_machine_cold": [
-        44555,
-        44555,
-        44555
-      ],
-      "cold_flash_state_machine_warm": [
-        429702,
-        429702,
-        429702
-      ],
-      "fnv1a_4k": [
-        491900,
-        491900,
-        491900
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "blood_flash": {
-    "id": "blood_flash",
-    "label": "Blood flash (-O3 Flash)",
-    "lang": "blood",
-    "expected_opt": "flash",
-    "bin_bytes": 76928,
-    "elf_sha256": "e4d2ae128911a32851ce0dcdac5631b12f56f9295aad67f2511746724685eab6",
-    "bin_sha256": "83c0066103724257ea2381924c0a5d90ed5027e09d19d40bffc562dc710b8a20",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 480,
-      ".flash.pad": 64800,
-      ".flash.text": 11320,
-      ".iram1.text": 1316,
-      ".dram0.data": 0,
-      ".dram0.bss": 0,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 7,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 7,
-      "kernel_requires_trap_calls": 3,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 452970,
-      "telemetry_parse": 190360,
-      "dsp_fir_q15": 327580,
-      "mmio_gpio_burst": 360226,
-      "cold_flash_state_machine_cold": 80144,
-      "cold_flash_state_machine_warm": 433648,
-      "fnv1a_4k": 493104
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        452970,
-        452970,
-        452970
-      ],
-      "telemetry_parse": [
-        190360,
-        190360,
-        190360
-      ],
-      "dsp_fir_q15": [
-        327580,
-        327580,
-        327580
-      ],
-      "mmio_gpio_burst": [
-        360226,
-        360226,
-        360226
-      ],
-      "cold_flash_state_machine_cold": [
-        80144,
-        80144,
-        80144
-      ],
-      "cold_flash_state_machine_warm": [
-        433648,
-        433648,
-        433648
-      ],
-      "fnv1a_4k": [
-        493104,
-        493104,
-        493104
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "blood_oz": {
-    "id": "blood_oz",
-    "label": "Blood Oz (-Oz Flash)",
-    "lang": "blood",
-    "expected_opt": "oz",
-    "bin_bytes": 74992,
-    "elf_sha256": "b639c9f47b8a2a1606e0d87d28d91630acbe731a3ee63ce7b6cc6301f292ee7b",
-    "bin_sha256": "059ff8005175ea328a6e1ab8b14108502ae16da5346a5ded0a570808914eda74",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 480,
-      ".flash.pad": 64800,
-      ".flash.text": 9388,
-      ".iram1.text": 912,
-      ".dram0.data": 0,
-      ".dram0.bss": 0,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 9,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 7,
-      "kernel_requires_trap_calls": 3,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 534252,
-      "telemetry_parse": 168208,
-      "dsp_fir_q15": 817034,
-      "mmio_gpio_burst": 380310,
-      "cold_flash_state_machine_cold": 83634,
-      "cold_flash_state_machine_warm": 553601,
-      "fnv1a_4k": 574810
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        534252,
-        534252,
-        534252
-      ],
-      "telemetry_parse": [
-        168208,
-        168208,
-        168208
-      ],
-      "dsp_fir_q15": [
-        817034,
-        817034,
-        817034
-      ],
-      "mmio_gpio_burst": [
-        380310,
-        380314,
-        380310
-      ],
-      "cold_flash_state_machine_cold": [
-        83634,
-        83634,
-        83634
-      ],
-      "cold_flash_state_machine_warm": [
-        553601,
-        553601,
-        553601
-      ],
-      "fnv1a_4k": [
-        574810,
-        574810,
-        574810
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "rust_o3": {
-    "id": "rust_o3",
-    "label": "Rust Safe baseline (-O3, Flash)",
-    "lang": "rust",
-    "expected_opt": "O3",
-    "bin_bytes": 77488,
-    "elf_sha256": "f170abe06f27899d53109081bf0facce10c710e5645f535f7829e8bbb40c37cf",
-    "bin_sha256": "af748b06740a7e33e44086c9f535b33e82b55c6a403c5a3d684d3164341b6740",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1536,
-      ".flash.pad": 63744,
-      ".flash.text": 11876,
-      ".iram1.text": 1324,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99,
-      ".debug_abbrev": 412,
-      ".debug_info": 4102,
-      ".debug_aranges": 136,
-      ".debug_ranges": 880,
-      ".debug_str": 4241,
-      ".debug_line": 2367
-    },
-    "traps": {
-      "bounds_check_calls": 40,
-      "kernel_bounds_check_calls": 40,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 2
-    },
-    "cycles_median": {
-      "crc32_slice": 493326,
-      "telemetry_parse": 299237,
-      "dsp_fir_q15": 796402,
-      "mmio_gpio_burst": 360471,
-      "cold_flash_state_machine_cold": 80628,
-      "cold_flash_state_machine_warm": 437683,
-      "fnv1a_4k": 657257
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        493326,
-        493326,
-        493326
-      ],
-      "telemetry_parse": [
-        299237,
-        299237,
-        299237
-      ],
-      "dsp_fir_q15": [
-        796402,
-        796402,
-        796402
-      ],
-      "mmio_gpio_burst": [
-        360511,
-        360471,
-        360471
-      ],
-      "cold_flash_state_machine_cold": [
-        80628,
-        80628,
-        80628
-      ],
-      "cold_flash_state_machine_warm": [
-        437683,
-        437683,
-        437683
-      ],
-      "fnv1a_4k": [
-        657257,
-        657257,
-        657257
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "rust_oz": {
-    "id": "rust_oz",
-    "label": "Rust Safe baseline (-Oz, Flash)",
-    "lang": "rust",
-    "expected_opt": "Oz",
-    "bin_bytes": 73504,
-    "elf_sha256": "4c54f59176142efbef00bad6b87c4ae9079863a5d387d5925de4b253f9e1dfd4",
-    "bin_sha256": "cbb2926efeda214469f93f809649909b15e1023106d4100103b6839044dd4481",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 624,
-      ".flash.pad": 64656,
-      ".flash.text": 7892,
-      ".iram1.text": 1256,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99,
-      ".debug_abbrev": 79,
-      ".debug_info": 130,
-      ".debug_aranges": 48,
-      ".debug_ranges": 32,
-      ".debug_str": 440,
-      ".debug_line": 177
-    },
-    "traps": {
-      "bounds_check_calls": 24,
-      "kernel_bounds_check_calls": 24,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 2
-    },
-    "cycles_median": {
-      "crc32_slice": 492456,
-      "telemetry_parse": 287432,
-      "dsp_fir_q15": 1148412,
-      "mmio_gpio_burst": 380231,
-      "cold_flash_state_machine_cold": 76172,
-      "cold_flash_state_machine_warm": 490655,
-      "fnv1a_4k": 574460
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        492456,
-        492456,
-        492456
-      ],
-      "telemetry_parse": [
-        287432,
-        287432,
-        287432
-      ],
-      "dsp_fir_q15": [
-        1148412,
-        1148412,
-        1148412
-      ],
-      "mmio_gpio_burst": [
-        380231,
-        380231,
-        380231
-      ],
-      "cold_flash_state_machine_cold": [
-        76172,
-        76172,
-        76172
-      ],
-      "cold_flash_state_machine_warm": [
-        490655,
-        490655,
-        490655
-      ],
-      "fnv1a_4k": [
-        574460,
-        574460,
-        574460
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "rust_opt_o3": {
-    "id": "rust_opt_o3",
-    "label": "Rust Safe optimized (-O3, Flash, aligned)",
-    "lang": "rust",
-    "expected_opt": "O3_opt",
-    "bin_bytes": 76048,
-    "elf_sha256": "689d5cfb7ace3e30f19e15281d344d9fd69b3eb6d73b14242daec435409e2cc7",
-    "bin_sha256": "80717ab26d206e388a1081aaecdcc21759a23ba67a669d0fa4e7ba0d79148713",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1552,
-      ".flash.pad": 63728,
-      ".flash.text": 10432,
-      ".iram1.text": 1324,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99,
-      ".debug_abbrev": 386,
-      ".debug_info": 4079,
-      ".debug_aranges": 128,
-      ".debug_ranges": 872,
-      ".debug_str": 4166,
-      ".debug_line": 2347
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 1
-    },
-    "cycles_median": {
-      "crc32_slice": 452268,
-      "telemetry_parse": 165889,
-      "dsp_fir_q15": 320962,
-      "mmio_gpio_burst": 360363,
-      "cold_flash_state_machine_cold": 80130,
-      "cold_flash_state_machine_warm": 433018,
-      "fnv1a_4k": 575281
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        452268,
-        452268,
-        452268
-      ],
-      "telemetry_parse": [
-        165889,
-        165889,
-        165889
-      ],
-      "dsp_fir_q15": [
-        320962,
-        320962,
-        320962
-      ],
-      "mmio_gpio_burst": [
-        360363,
-        360363,
-        360363
-      ],
-      "cold_flash_state_machine_cold": [
-        80130,
-        80130,
-        80130
-      ],
-      "cold_flash_state_machine_warm": [
-        433018,
-        433018,
-        433018
-      ],
-      "fnv1a_4k": [
-        575281,
-        575281,
-        575281
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "rust_opt_iram": {
-    "id": "rust_opt_iram",
-    "label": "Rust Safe optimized (-O3, IRAM, aligned)",
-    "lang": "rust",
-    "expected_opt": "O3_opt_iram",
-    "bin_bytes": 69264,
-    "elf_sha256": "9d6094a38e8998684121cb1e1ecca178d894f2ec5245199ad74c5661638ca0e2",
-    "bin_sha256": "26e75b3ecaf51ee5c5bee2e57a50a7dbf3065520cfc759ea6f3cf0977d6a0109",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1552,
-      ".flash.pad": 63728,
-      ".flash.text": 3656,
-      ".iram1.text": 8096,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99,
-      ".debug_abbrev": 386,
-      ".debug_info": 4079,
-      ".debug_aranges": 128,
-      ".debug_ranges": 872,
-      ".debug_str": 4166,
-      ".debug_line": 2347
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 1
-    },
-    "cycles_median": {
-      "crc32_slice": 453686,
-      "telemetry_parse": 172252,
-      "dsp_fir_q15": 325078,
-      "mmio_gpio_burst": 360164,
-      "cold_flash_state_machine_cold": 44782,
-      "cold_flash_state_machine_warm": 434365,
-      "fnv1a_4k": 575124
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        453686,
-        453686,
-        453686
-      ],
-      "telemetry_parse": [
-        172252,
-        172252,
-        172252
-      ],
-      "dsp_fir_q15": [
-        325078,
-        325078,
-        325078
-      ],
-      "mmio_gpio_burst": [
-        360164,
-        360164,
-        360164
-      ],
-      "cold_flash_state_machine_cold": [
-        44782,
-        44782,
-        44782
-      ],
-      "cold_flash_state_machine_warm": [
-        434365,
-        434365,
-        434365
-      ],
-      "fnv1a_4k": [
-        575124,
-        575124,
-        575124
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "cpp_o3": {
-    "id": "cpp_o3",
-    "label": "C++20 idiomatic (-O3 LTO, Flash)",
-    "lang": "cpp20",
-    "expected_opt": "O3",
-    "bin_bytes": 75856,
-    "elf_sha256": "a80a9f472aec933a3de1c2bcecd5e0a929a98f5fc6313804aa1cf029a3e1099a",
-    "bin_sha256": "bfa867d862282928fd63906bcf934b2e0aeb9c0a74073169c217cfb6ee60d531",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1392,
-      ".flash.pad": 63888,
-      ".flash.text": 10252,
-      ".iram1.text": 1136,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 452288,
-      "telemetry_parse": 149599,
-      "dsp_fir_q15": 355658,
-      "mmio_gpio_burst": 360326,
-      "cold_flash_state_machine_cold": 78090,
-      "cold_flash_state_machine_warm": 419023,
-      "fnv1a_4k": 574335
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        452288,
-        452288,
-        452288
-      ],
-      "telemetry_parse": [
-        149599,
-        149599,
-        149599
-      ],
-      "dsp_fir_q15": [
-        355658,
-        355658,
-        355658
-      ],
-      "mmio_gpio_burst": [
-        360326,
-        360326,
-        360362
-      ],
-      "cold_flash_state_machine_cold": [
-        78090,
-        78090,
-        78090
-      ],
-      "cold_flash_state_machine_warm": [
-        419023,
-        419023,
-        419023
-      ],
-      "fnv1a_4k": [
-        574335,
-        574335,
-        574335
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "cpp_oz": {
-    "id": "cpp_oz",
-    "label": "C++20 idiomatic (-Oz LTO, Flash)",
-    "lang": "cpp20",
-    "expected_opt": "Oz",
-    "bin_bytes": 71792,
-    "elf_sha256": "2b6e62548b1ad16b8853daf23fe5079d6a6ecd769f0eed443bd0921bc332477d",
-    "bin_sha256": "4c717e0f19bbeef38ad43c0493a4075e98b2bb39b5c7adc39d0fe450a4b06edc",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 624,
-      ".flash.pad": 64656,
-      ".flash.text": 6188,
-      ".iram1.text": 856,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 532966,
-      "telemetry_parse": 286407,
-      "dsp_fir_q15": 891685,
-      "mmio_gpio_burst": 380036,
-      "cold_flash_state_machine_cold": 74120,
-      "cold_flash_state_machine_warm": 482841,
-      "fnv1a_4k": 655826
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        532966,
-        532966,
-        532966
-      ],
-      "telemetry_parse": [
-        286407,
-        286407,
-        286407
-      ],
-      "dsp_fir_q15": [
-        891685,
-        891685,
-        891685
-      ],
-      "mmio_gpio_burst": [
-        380036,
-        380036,
-        380036
-      ],
-      "cold_flash_state_machine_cold": [
-        74120,
-        74120,
-        74120
-      ],
-      "cold_flash_state_machine_warm": [
-        482841,
-        482841,
-        482841
-      ],
-      "fnv1a_4k": [
-        655826,
-        655826,
-        655826
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "cpp_o3_iram": {
-    "id": "cpp_o3_iram",
-    "label": "C++20 idiomatic (-O3 LTO, IRAM)",
-    "lang": "cpp20",
-    "expected_opt": "O3_iram",
-    "bin_bytes": 69696,
-    "elf_sha256": "553decd43e102c526eddfb11394ad3562f647a900eb43248850c72a838e0876d",
-    "bin_sha256": "e396d41b858959513df880bf153cef5a9aaf868592bf907d69c38df6215f709b",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1392,
-      ".flash.pad": 63888,
-      ".flash.text": 4080,
-      ".iram1.text": 7784,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 495290,
-      "telemetry_parse": 154283,
-      "dsp_fir_q15": 369637,
-      "mmio_gpio_burst": 360118,
-      "cold_flash_state_machine_cold": 43768,
-      "cold_flash_state_machine_warm": 424488,
-      "fnv1a_4k": 492882
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        495290,
-        495290,
-        495290
-      ],
-      "telemetry_parse": [
-        154283,
-        154283,
-        154283
-      ],
-      "dsp_fir_q15": [
-        369637,
-        369637,
-        369637
-      ],
-      "mmio_gpio_burst": [
-        360118,
-        360118,
-        360118
-      ],
-      "cold_flash_state_machine_cold": [
-        43768,
-        43768,
-        43768
-      ],
-      "cold_flash_state_machine_warm": [
-        424488,
-        424488,
-        424488
-      ],
-      "fnv1a_4k": [
-        492882,
-        492882,
-        492882
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  },
-  "cpp_o3_restrict_iram": {
-    "id": "cpp_o3_restrict_iram",
-    "label": "C++20 tuned (-O3 LTO, __restrict__, IRAM, aligned)",
-    "lang": "cpp20",
-    "expected_opt": "O3_restrict_iram",
-    "bin_bytes": 69808,
-    "elf_sha256": "ea298fb0d53220b31aad56414b3d4e3e45a94863b1de41a125c500e5be5e13db",
-    "bin_sha256": "9b78f782ffcc9783c7f90c75024f17a7eb83ce8e97a87d977f84b3c3bab1cde2",
-    "sections": {
-      ".flash.appdesc": 256,
-      ".flash.rodata": 1392,
-      ".flash.pad": 63888,
-      ".flash.text": 4204,
-      ".iram1.text": 7812,
-      ".dram0.data": 0,
-      ".dram0.bss": 13504,
-      ".dram0.heap": 8192,
-      ".dram0.arena": 8192,
-      ".riscv.attributes": 99
-    },
-    "traps": {
-      "bounds_check_calls": 0,
-      "kernel_bounds_check_calls": 0,
-      "requires_trap_calls": 0,
-      "kernel_requires_trap_calls": 0,
-      "other_panic_calls": 0
-    },
-    "cycles_median": {
-      "crc32_slice": 453857,
-      "telemetry_parse": 153200,
-      "dsp_fir_q15": 331519,
-      "mmio_gpio_burst": 360022,
-      "cold_flash_state_machine_cold": 43369,
-      "cold_flash_state_machine_warm": 421917,
-      "fnv1a_4k": 492929
-    },
-    "cycles_all_runs": {
-      "crc32_slice": [
-        453857,
-        453857,
-        453857
-      ],
-      "telemetry_parse": [
-        153200,
-        153200,
-        153200
-      ],
-      "dsp_fir_q15": [
-        331519,
-        331519,
-        331519
-      ],
-      "mmio_gpio_burst": [
-        360022,
-        360022,
-        360022
-      ],
-      "cold_flash_state_machine_cold": [
-        43369,
-        43369,
-        43369
-      ],
-      "cold_flash_state_machine_warm": [
-        421917,
-        421917,
-        421917
-      ],
-      "fnv1a_4k": [
-        492929,
-        492929,
-        492929
-      ]
-    },
-    "checksums_verified": true,
-    "provenance": {
-      "timestamp_utc": "2026-12-27T11:31:18Z",
-      "git_head": "7c3ab88",
-      "blood": "blood 0.0.25 (store vintage #e480e909)",
-      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
-      "clang": "clang version 23.1.8 (Fedora 23.1.8-2.fc45)",
-      "esptool": "esptool v5.5.0",
-      "runs": 3
-    }
-  }
-};
-const COLORS = {
-  blood_auto: "#f85149",
-  blood_flash: "#ff7b72",
-  rust_o3: "#d29922",
-  rust_opt_o3: "#e3b341",
-  rust_opt_iram: "#f0c869",
-  cpp_o3: "#58a6ff",
-  cpp_o3_iram: "#79c0ff",
-  cpp_o3_restrict_iram: "#a5d6ff",
-};
-const ORDER = Object.keys(COLORS);
-const WORKLOADS = [
-  ["crc32_slice", "crc32_slice (10x4 KB)"],
-  ["telemetry_parse", "telemetry_parse (20x64 frames)"],
-  ["dsp_fir_q15", "dsp_fir_q15 (10x512x16 taps)"],
-  ["mmio_gpio_burst", "mmio_gpio_burst (10k writes)"],
-  ["cold_flash_state_machine_warm", "sm_warm (10x128 pkts)"],
-  ["fnv1a_4k", "fnv1a_4k (20x4 KB)"],
-  ["cold_flash_state_machine_cold", "sm_cold (post I-cache inv)"],
-];
-const root = document.getElementById("charts");
-for (const [k, title] of WORKLOADS) {
-  const card = document.createElement("div");
-  card.className = "card";
-  card.innerHTML = `<h2>${title}</h2>`;
-  const vals = ORDER.filter(id => DATA[id]).map(id => [id, DATA[id].cycles_median[k]]);
-  const maxV = Math.max(...vals.map(x => x[1]));
-  for (const [id, v] of vals) {
-    const pct = (v / maxV * 100).toFixed(1);
-    const row = document.createElement("div");
-    row.className = "row";
-    row.innerHTML = `<div>${id}</div><div class="bar-bg"><div class="bar" style="width:${pct}%;background:${COLORS[id]}"></div></div><div class="val">${v.toLocaleString()}</div>`;
-    card.appendChild(row);
-  }
-  root.appendChild(card);
-}
-</script>
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="720" viewBox="0 0 1240 720">
+  <defs>
+    <radialGradient id="topGlow" cx="12%" cy="0%" r="50%">
+      <stop offset="0%" stop-color="#E11D48" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#E11D48" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#0A0C10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bloodGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1240" height="720" fill="#0A0C10"/>
+  <rect width="1240" height="720" fill="url(#topGlow)"/>
+
+  <text x="52" y="48" font-family="Inter, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#F8FAFC" letter-spacing="-0.5">Bare-Metal Blood vs. Safe Rust &amp; C++20 on ESP32-C6</text>
+  <text x="52" y="72" font-family="FiraCode Nerd Font, DejaVu Sans Mono, monospace" font-size="11.5" fill="#7D899C">160 MHz RV32IMAC · No FPU · No OS · Stock Blood 0.0.25 · rustc 1.99 · clang 23 · 231 silicon runs</text>
+
+  <line x1="52" y1="92" x2="1188" y2="92" stroke="#1C2230" stroke-width="1"/>
+  <text x="52" y="128" font-family="Inter, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.35x</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster than Safe Rust</tspan>
+  </text>
+  <text x="52" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">6-kernel geomean (1.40x incl. cold-cache)</text>
+
+  <line x1="438" y1="104" x2="438" y2="152" stroke="#1C2230" stroke-width="1"/>
+  <text x="462" y="128" font-family="Inter, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">1.81x</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">faster cold-cache wake</tspan>
+  </text>
+  <text x="462" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">Auto Hot-IRAM vs Flash (44.6k vs 80.6k cyc)</text>
+
+  <line x1="848" y1="104" x2="848" y2="152" stroke="#1C2230" stroke-width="1"/>
+  <text x="872" y="128" font-family="Inter, sans-serif">
+    <tspan font-size="26" font-weight="800" fill="#FB7185" letter-spacing="-0.6">0</tspan>
+    <tspan dx="8" dy="-1" font-size="13.5" font-weight="600" fill="#E2E8F0">inner bounds traps · 736 B .rodata</tspan>
+  </text>
+  <text x="872" y="148" font-family="Inter, sans-serif" font-size="11.5" fill="#7D899C">vs. 40 traps &amp; 1,792 B in Safe Rust (-O3)</text>
+
+  <line x1="52" y1="166" x2="1188" y2="166" stroke="#1C2230" stroke-width="1"/>
+
+  <text x="52" y="196" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Speedup over Safe Rust Baseline (log2 scale, 1.00x = 0 origin, longer = faster)</text>
+  <rect x="742" y="187" width="10" height="10" rx="2.5" fill="#F43F5E"/>
+  <text x="757" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">Blood auto (IRAM/Flash)</text>
+  <rect x="908" y="187" width="10" height="10" rx="2.5" fill="#EAB308"/>
+  <text x="923" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">Rust Opt (IRAM)</text>
+  <rect x="1032" y="187" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  <text x="1047" y="196" font-family="Inter, sans-serif" font-size="11.2" font-weight="500" fill="#CBD5E1">C++20 (__restrict__ IRAM)</text>
+  <line x1="248.0" y1="214" x2="248.0" y2="636" stroke="#475569" stroke-width="1.5"/>
+  <text x="248.0" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1">1.0x</text>
+  <line x1="427.3" y1="214" x2="427.3" y2="636" stroke="#161B26" stroke-width="1"/>
+  <text x="427.3" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.25x</text>
+  <line x1="573.8" y1="214" x2="573.8" y2="636" stroke="#161B26" stroke-width="1"/>
+  <text x="573.8" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">1.5x</text>
+  <line x1="805.0" y1="214" x2="805.0" y2="636" stroke="#161B26" stroke-width="1"/>
+  <text x="805.0" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.0x</text>
+  <line x1="984.3" y1="214" x2="984.3" y2="636" stroke="#161B26" stroke-width="1"/>
+  <text x="984.3" y="655" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="10.5" font-weight="400" fill="#64748B">2.5x</text>
+  <text x="52" y="241" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FIR Q15 DSP</text>
+  <text x="52" y="257" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x512x16 taps · base 796.4k</text>
+  <rect x="248" y="224" width="723.9" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="980.9" y="234.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">2.46x · 323.5k cyc</text>
+  <rect x="1110.4" y="223.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="1131.4" y="233.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="240" width="720.0" height="9" rx="3" fill="#EAB308"/>
+  <rect x="248" y="252" width="704.3" height="9" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="275" x2="1188" y2="275" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="300" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Cold-Cache Wake</text>
+  <text x="52" y="316" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">post I-cache inv · base 80.6k</text>
+  <rect x="248" y="283" width="476.6" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="733.6" y="293.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.81x · 44.6k cyc</text>
+  <rect x="248" y="299" width="472.5" height="9" rx="3" fill="#EAB308"/>
+  <rect x="248" y="311" width="498.3" height="9" rx="3" fill="#38BDF8"/>
+  <text x="755.3" y="319" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.86x · 43.4k cyc</text>
+  <line x1="52" y1="334" x2="1188" y2="334" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="359" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">Telemetry Parse</text>
+  <text x="52" y="375" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">20x64 frames · base 299.2k</text>
+  <rect x="248" y="342" width="386.5" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="643.5" y="352.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.62x · 185.0k cyc</text>
+  <rect x="248" y="358" width="443.8" height="9" rx="3" fill="#EAB308"/>
+  <text x="700.8" y="366" font-family="FiraCode Nerd Font, monospace" font-size="9.5" fill="#FDE047">1.74x</text>
+  <rect x="248" y="370" width="538.0" height="9" rx="3" fill="#38BDF8"/>
+  <text x="795.0" y="378" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.95x · 153.2k cyc</text>
+  <line x1="52" y1="393" x2="1188" y2="393" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="418" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">FNV-1a 4 KB</text>
+  <text x="52" y="434" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">20x4 KB hash · base 657.3k</text>
+  <rect x="248" y="401" width="232.9" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="489.9" y="411.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.34x · 491.9k cyc</text>
+  <rect x="619.4" y="400.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="640.4" y="410.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="417" width="107.3" height="9" rx="3" fill="#EAB308"/>
+  <text x="364.3" y="425" font-family="FiraCode Nerd Font, monospace" font-size="9.5" fill="#FDE047">1.14x</text>
+  <rect x="248" y="429" width="231.2" height="9" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="452" x2="1188" y2="452" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="477" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">CRC-32 Slice</text>
+  <text x="52" y="493" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x4 KB · base 493.3k</text>
+  <rect x="248" y="460" width="72.4" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="329.4" y="470.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.09x · 450.8k cyc</text>
+  <rect x="458.9" y="459.5" width="42" height="14" rx="3.5" fill="#3B0D1B" stroke="#9F1239" stroke-width="0.9"/>
+  <text x="479.9" y="469.7" text-anchor="middle" font-family="FiraCode Nerd Font, monospace" font-size="8.5" font-weight="700" fill="#FDA4AF">BEST</text>
+  <rect x="248" y="476" width="67.3" height="9" rx="3" fill="#EAB308"/>
+  <rect x="248" y="488" width="67.0" height="9" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="511" x2="1188" y2="511" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="536" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">State Machine (Warm)</text>
+  <text x="52" y="552" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10x128 pkts · base 437.7k</text>
+  <rect x="248" y="519" width="14.8" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="271.8" y="529.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.02x · 429.7k cyc</text>
+  <rect x="248" y="535" width="6.1" height="9" rx="3" fill="#EAB308"/>
+  <rect x="248" y="547" width="29.5" height="9" rx="3" fill="#38BDF8"/>
+  <text x="286.5" y="555" font-family="FiraCode Nerd Font, monospace" font-size="9.8" fill="#7DD3FC">1.04x · 421.9k cyc</text>
+  <line x1="52" y1="570" x2="1188" y2="570" stroke="#131823" stroke-width="1"/>
+  <text x="52" y="595" font-family="Inter, sans-serif" font-size="13.5" font-weight="600" fill="#F1F5F9">MMIO GPIO Burst</text>
+  <text x="52" y="611" font-family="FiraCode Nerd Font, monospace" font-size="10.2" fill="#64748B">10k reg writes · base 360.5k</text>
+  <rect x="248" y="578" width="3.0" height="13" rx="3" fill="url(#bloodGrad)"/>
+  <text x="260.0" y="588.5" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="700" fill="#FDA4AF">1.00x · 360.1k cyc</text>
+  <rect x="248" y="594" width="3.0" height="9" rx="3" fill="#EAB308"/>
+  <rect x="248" y="606" width="3.0" height="9" rx="3" fill="#38BDF8"/>
+  <line x1="52" y1="676" x2="1188" y2="676" stroke="#1C2230" stroke-width="1"/>
+  <text x="52" y="700" font-family="FiraCode Nerd Font, monospace" font-size="10.8" fill="#7D899C">
+    <tspan fill="#FB7185" font-weight="600">vs. Tuned IRAM:</tspan> 1.02x vs. Rust Opt · 0.97x vs. C++20 __restrict__ · 0 B static .bss · All 7 checksums bit-exact
+  </text>
+  <text x="1188" y="700" text-anchor="end" font-family="FiraCode Nerd Font, monospace" font-size="11" font-weight="600" fill="#CBD5E1">github.com/nskier/blood-esp</text>
+</svg>
+
 </body>
 </html>

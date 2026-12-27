@@ -111,22 +111,22 @@ python3 compiler/wifi_rt/fetch_blobs.py
   <img src="results/benchmark_chart.png" alt="ESP32-C6 Hardware Benchmarks: Bare-Metal Blood vs Safe Rust and C++20" width="840" />
 </p>
 
-Comparison of Blood (`0.0.25` + `blood-esp`, `opt -passes=default<O3>` with `optsize minsize` on cold/Oz functions), Safe `no_std` Rust (`rustc 1.99.0`, `#[forbid(unsafe_code)]` on all compute bodies, `-C lto=fat` — both baseline and bounds-elided `opt-safe` + manual `.iram1.text`), and C++20 (`clang++ 23.1.8`, `-fno-exceptions -fno-rtti`, `llvm-link` + `clang -O3` bitcode LTO — both idiomatic and `__restrict__` + manual `.iram1.text`) on an ESP32-C6 (QFN40, rev v0.2, 160 MHz HP core, DIO 80 MHz Flash). All 11 binaries share the same `compiler/rt/` startup, PLL setup, linker script, and `CSR_PCCR_MACHINE` cycle counter, measured as the median of 3 hardware resets with bit-for-bit verified checksums. Full 11-variant tables, `-Oz` numbers, ELF hashes, and raw logs are in [`results/esp32c6-hardware-report.md`](results/esp32c6-hardware-report.md).
+Comparison of Blood (`0.0.25` + `blood-esp`, `opt -passes=default<O3>` with `optsize minsize` on cold/Oz functions), Safe `no_std` Rust (`rustc 1.99.0`, `#[forbid(unsafe_code)]` on all compute bodies, `-C linker-plugin-lto`, both baseline and bounds-elided `opt-safe` + manual `.iram1.text`), and C++20 (`clang++ 23.1.8`, `-fno-exceptions -fno-rtti`, `llvm-link` + `clang -O3` bitcode LTO, both idiomatic and `__restrict__` + manual `.iram1.text`) on an ESP32-C6 (QFN40, rev v0.2, 160 MHz HP core, DIO 80 MHz Flash). All 3 languages execute identical algorithms from [`bench/workloads.md`](bench/workloads.md), and all 3 tuned tiers (`blood_auto`, `rust_opt_*`, `cpp_o3_restrict_iram`) use symmetric RV32IMAC tuning (`sifive-e31` scheduling, 4-byte loop alignment, post-RA scheduling). All 11 binaries share the same `compiler/rt/` startup, PLL setup, linker script, and `CSR_PCCR_MACHINE` cycle counter, measured as the median of 3 hardware resets with bit-for-bit verified checksums. Full 11-variant tables, `-Oz` numbers, ELF hashes, and raw logs are in [`results/esp32c6-hardware-report.md`](results/esp32c6-hardware-report.md).
 
 | Workload (160 MHz cycles, lower is better) | Blood `auto` (`-O3` IRAM / `-Oz` Flash) | Blood `flash` (`-O3`) | Rust Safe (`-O3`) | Rust Safe Opt (`-O3` IRAM) | C++20 (`-O3`) | C++20 Tuned (`__restrict__` IRAM) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `crc32_slice` (10x4 KB) | **450,846** | 452,970 | 493,326 | 453,686 | 452,288 | 453,857 |
-| `telemetry_parse` (20x64 frames) | 184,984 | 190,360 | 299,237 | 172,252 | **149,599** | 153,200 |
-| `dsp_fir_q15` (10x512x16 taps) | **323,506** | 327,580 | 796,402 | 325,078 | 355,658 | 331,519 |
-| `mmio_gpio_burst` (10k writes) | 360,113 | 360,226 | 360,471 | 360,164 | 360,326 | **360,022** |
-| `sm_warm` (10x128 pkts) | 429,702 | 433,648 | 437,683 | 434,365 | **419,023** | 421,917 |
-| `fnv1a_4k` (20x4 KB) | **491,900** | 493,104 | 657,257 | 575,124 | 574,335 | 492,929 |
-| **Steady-state geomean** (Blood `auto` speedup) | 1.000x | 1.010x | 1.346x | 1.018x | 1.003x | 0.971x |
-| `sm_cold` (post I-cache inv, Flash vs. IRAM) | 44,555 | 80,144 | 80,628 | 44,782 | 78,090 | **43,369** |
-| Total code / `.rodata` | 12,896 / **736 B** | 12,636 / **736 B** | 13,200 / 1,792 B | 11,752 / 1,808 B | **11,388** / 1,648 B | 12,016 / 1,648 B |
-| Kernel bounds-check calls | **0** | **0** | 40 | **0** | 0 *(unchecked)* | 0 *(unchecked)* |
+| `dsp_fir_q15` (10x512x16 taps) | 272,174 | 276,047 | 784,355 | 273,851 | 355,776 | **269,977** |
+| `telemetry_parse` (20x64 frames) | **130,079** | 134,643 | 149,708 | 135,438 | 131,646 | 137,426 |
+| `fnv1a_4k` (20x4 KB) | **409,980** | 411,104 | 575,174 | 411,290 | 574,335 | 411,001 |
+| `crc32_slice` (10x4 KB) | 450,850 | 453,016 | 493,380 | 415,932 | 452,288 | **415,931** |
+| `sm_warm` (10x128 pkts) | **412,007** | 412,020 | 425,920 | 412,592 | 419,023 | 417,787 |
+| `sm_cold` (post I-cache inv, Flash vs. IRAM) | 42,813 | 77,159 | 79,684 | **42,760** | 78,128 | 42,957 |
+| **Compute + Cold geomean (6)** (Blood `auto` speedup) | 1.000x | 1.114x | 1.463x | 0.995x | 1.229x | 0.998x |
+| `mmio_gpio_burst` (10k writes, APB bus floor) | 360,129 | 360,200 | 360,544 | 360,051 | 360,114 | **360,018** |
+| Total code / `.rodata` | 12,628 / **752 B** | 12,360 / **752 B** | 11,928 / 1,792 B | 11,380 / 1,808 B | **11,332** / 1,648 B | 11,844 / 1,648 B |
+| Kernel bounds-check calls | **0** | **0** | 3 | **0** | 0 *(unchecked)* | 0 *(unchecked)* |
 
-Across the 6 steady-state warm workloads, Blood `auto` runs 1.346x faster than baseline Safe Rust, 1.018x faster than bounds-elided Safe Rust in IRAM, and within 2.9% of tuned `__restrict__` C++20 in IRAM (winning `crc32_slice`, `dsp_fir_q15`, and `fnv1a_4k`, while trailing on `telemetry_parse` and `sm_warm`). On `sm_cold`, automatic Hot-IRAM placement matches manual IRAM placement in Rust and C++ (~1.75–1.81x faster than Flash). Because stock Blood's `wasm32` target still carries 64-bit slice lengths, Blood kernels bound lengths with `requires len <= 0xFFFF_FFFF` and iterate with `u32` counters (0 inner kernel bounds checks, 3 one-time entry `requires` checks across the 10 kernels) to avoid RV32 64-bit loop overhead cleanly. Re-run the full suite on hardware with:
+Across the 6 compute + cold-cache workloads, Blood `auto` runs **1.46x faster than baseline Safe Rust** (`1.39x` warm compute, `1.86x` cold wake), **1.23x faster than idiomatic C++20** (`1.14x` warm compute, `1.31x` FIR via automatic `noalias`, `1.82x` cold wake via automatic Hot-IRAM), and matches hand-tuned IRAM tiers within 0.2%-0.5% (`0.998x` vs. C++20 `__restrict__` IRAM, `0.995x` vs. bounds-elided Safe Rust IRAM) while winning `telemetry_parse`, `fnv1a_4k`, and `sm_warm` outright with `0` `unsafe` and 2.2x-2.4x smaller `.flash.rodata` (`752 B`). Because stock Blood's `wasm32` target still carries 64-bit slice lengths, Blood kernels bound lengths with `requires len <= 0xFFFF_FFFF` and iterate with `u32` counters (0 inner kernel bounds checks, 3 one-time entry `requires` checks across the 10 kernels) to avoid RV32 64-bit loop overhead cleanly. Re-run the full suite on hardware with:
 
 ```sh
 bash bench/blood_bench/build.sh && bash bench/rust_bench/build.sh && bash bench/cpp_bench/build.sh

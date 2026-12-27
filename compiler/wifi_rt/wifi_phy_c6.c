@@ -856,6 +856,7 @@ int32_t wifi_rt_init_sta(const uint8_t *ssid, uint32_t ssid_len,
     while (!g_sta_started && (wifi_rt_now_ms() - t0) < 3000ull) {
         rtos_delay_ms(10u);
     }
+    (void)esp_wifi_set_ps(0 /* WIFI_PS_NONE: keep STA radio 100% awake, zero DTIM jitter! */);
     (void)esp_wifi_set_max_tx_power(68); /* 17 dBm */
 
     ets_printf("[WIFI] step6: connecting to AP...\n");
@@ -873,6 +874,9 @@ int32_t wifi_rt_init_sta(const uint8_t *ssid, uint32_t ssid_len,
             (void)esp_wifi_connect_internal();
         }
         rtos_delay_ms(20u);
+    }
+    if (g_sta_connected) {
+        (void)esp_wifi_set_ps(0 /* WIFI_PS_NONE */);
     }
     return g_sta_connected ? 0 : -3;
 }

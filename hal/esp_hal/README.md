@@ -1,20 +1,12 @@
-# `esp_hal` — Pure-Blood Bare-Metal ESP32-C6 HAL
+# esp_hal
 
-A zero-cost, zero-`unsafe` (for callers), zero-heap Blood Hardware Abstraction Layer
-for the Espressif **ESP32-C6** (RISC-V RV32IMAC).
+Bare-metal ESP32-C6 (RV32IMAC) HAL written in Blood. Callers use `needs { esp_hal.EspBus }`, which compiles down to LTO-inlined `lw`/`sw`/`csrr` under `provide { esp_hal.Hardware }` on chip and runs against an in-memory simulator under `provide { esp_hal.SimBus }` in `blood test`.
 
-## Why Blood on ESP32-C6
+Pins and GDMA channels use refinement types (`Pin = u8 where self <= 30`, `Channel = u8 where self <= 2`), so out-of-range values fail at compile time. `linear struct DmaTransfer` forces every path to call `wait_complete(move tx)` or `cancel(move tx)` (it enforces handle consumption rather than exclusive buffer/channel borrowing). Hot GPIO, timer, UART, SPI, and DMA paths are checked with `@budget(max_heap_allocs: 0)`.
 
-| Capability | Module | Guarantee |
-|---|---|---|
-| **Static Effect Monomorphization** | `mmio.blood`, `sim.blood` | `needs { esp_hal.EspBus }` compiles to single-instruction LTO-inlined `lw`/`sw`/`csrr` under `provide { esp_hal.Hardware }`, and swaps to a deterministic in-memory simulator under `provide { esp_hal.SimBus }` for sub-second Linux host tests. |
-| **Refinement-Typed Pins & Channels** | `gpio.blood`, `dma.blood` | `pub type Pin = u8 where self <= 30` and `pub type Channel = u8 where self <= 2` reject invalid pins/channels at compile time with zero runtime branch overhead. |
-| **Linear DMA Handle Lifecycle** | `dma.blood`, `spi.blood` | `pub linear struct DmaTransfer` cannot be dropped or forgotten — every code path must consume the handle via `wait_complete(move tx)` or `cancel(move tx)` (it enforces transfer handle consumption rather than exclusive buffer/channel borrowing). |
-| **Compile-Checked Zero Heap** | `uart.blood`, `hal_tests.blood` | Hot-path GPIO, Timer, UART formatting, SPI, and DMA routines pass `@budget(max_heap_allocs: 0)`. |
+## `RawEsp` intrinsics (`compiler/rt/` ABI)
 
-## `RawEsp` Hardware Intrinsics (`compiler/rt/` ABI)
-
-| Blood `RawEsp` Method | C/LLVM Symbol | Signature |
+| Blood method | C symbol | Signature |
 |---|---|---|
 | `RawEsp.mmio_read32` | `esp_mmio_read32` | `uint32_t esp_mmio_read32(uint32_t addr)` |
 | `RawEsp.mmio_write32` | `esp_mmio_write32` | `void esp_mmio_write32(uint32_t addr, uint32_t val)` |

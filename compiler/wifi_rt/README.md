@@ -1,40 +1,31 @@
-# `compiler/wifi_rt/` — Bare-Metal ESP32-C6 Wi-Fi & QSPI Flash Runtime
+# compiler/wifi_rt
 
-A freestanding, zero-ESP-IDF, zero-FreeRTOS, zero-lwIP bare-metal Wi-Fi runtime for
-the **ESP32-C6** (RISC-V RV32IMAC). It links Espressif's precompiled RF/PHY/MAC static
-archives behind a compact preemptive RV32 RTOS and exposes raw 802.3 Ethernet frames
-directly to pure-Blood [`net/blood_net/`](../../net/blood_net/README.md).
+Freestanding bare-metal Wi-Fi and QSPI Flash runtime for the ESP32-C6 (RV32IMAC), without ESP-IDF, FreeRTOS, or lwIP. It links Espressif's precompiled RF/PHY/MAC static archives behind a small preemptive RV32 scheduler and passes raw 802.3 Ethernet frames directly to [`net/blood_net/`](../../net/blood_net/README.md).
 
-## Architecture
+## Layout
 
 | File | Role |
 |---|---|
-| `start_wifi.S` | Cold boot (`_start`), 256-byte-aligned vectored `mtvec` table (`.option norvc` guaranteeing 4-byte `j` entries), PLIC IRQ trampoline, CLINT MSIP 32-register preemptive context switcher, and IRAM exception entry. |
-| `wifi_osi.c` | 16-byte-aligned coalescing free-list heap (`rtos_malloc`, `rtos_malloc_aligned`, `rtos_calloc`, `rtos_realloc`, `rtos_free`), 10-task preemptive priority scheduler, 1 kHz `SYSTIMER_TARGET0` tick + timer daemon, semaphores/mutexes/queues, 127-field ESP32-C6 `wifi_osi_funcs_t`, Mask ROM syscall table (`0x4087ffd4`), and 100% IRAM+ROM `wifi_rt_on_exception` handler (zero Flash `.rodata` loads). |
-| `wifi_phy_c6.c` | ESP32-C6 early hardware bringup (APM disable, WDT disable, 160 MHz PLL, PMU/I2C RF power-up), `register_chipv7_phy` calibration, SoftAP + WPA2-PSK STA bringup, and 12-slot raw 802.3 RX ring + TX bridge. |
-| `blood_rt_wifi.c` | Full-LTO-inlinable ESP32-C6 intrinsics (`esp_mmio_*`, `esp_read_cycles`, `esp_icache_invalidate`, `esp_uart_*`), Blood 0.0.25 runtime globals & scoped arena hooks (`__blood_arena_drops`, `BLOOD_MIN_ALIGN = 16`), per-function `.flash.text.<fn>` traps & shift-safe 64-bit div helpers, parameterized SoftAP/STA config, and optional static BSS stream bridge (`wifi_rt_br_*`). |
-| `flash_store.c` | Crash-safe, power-loss-safe double-buffered A/B QSPI Flash store at `0x3E0000`/`0x3E4000` (16 KB/slot, 16,368 B max payload, IEEE CRC-32, atomic header-last commit, 100% XIP-safe IRAM functions). Exports `esp_flash_*` and `wifi_flash_*`. |
-| `esp32c6_wifi.ld` | Linker script mapping Flash XIP (`0x42000020`), IRAM/DRAM (`0x40800000..0x4086E000`), BSS/arena, Wi-Fi heap, and configurable main stack (defaults to 64 KB via `DEFINED(_wifi_main_stack_size)`; override with `--defsym=_wifi_main_stack_size=...` in any argument position). |
-| `rom/*.ld` | ESP32-C6 Mask ROM symbol tables (`esp32c6.rom*.ld`, `additional.ld`). |
-| `fetch_blobs.py` | SHA-256-pinned fetcher & verifier for the 12 Espressif RF/PHY `.a` blobs (stored gitignored in `blobs/`). |
+| `start_wifi.S` | Cold boot (`_start`), 256B-aligned `norvc` `mtvec` table, PLIC IRQ trampoline, CLINT MSIP context switcher, IRAM exception entry. |
+| `wifi_osi.c` | 16B-aligned free-list heap, 10-task preemptive scheduler, 1 kHz `SYSTIMER_TARGET0` tick and timer daemon, semaphores/mutexes/queues, `wifi_osi_funcs_t`, ROM syscall table (`0x4087ffd4`), and IRAM-only exception handler. |
+| `wifi_phy_c6.c` | Early bringup (APM/WDT disable, 160 MHz PLL, PMU/I2C RF power-up), PHY calibration, SoftAP/WPA2-PSK STA init, and 12-slot raw 802.3 RX ring + TX bridge. |
+| `blood_rt_wifi.c` | LTO-inlined intrinsics, Blood `0.0.25` runtime globals and scoped arena hooks (`__blood_arena_drops`, `BLOOD_MIN_ALIGN = 16`), per-function traps, SoftAP/STA config wrappers, and optional stream bridge (`wifi_rt_br_*`). |
+| `flash_store.c` | Double-buffered A/B QSPI Flash store at `0x3E0000`/`0x3E4000` (16 KB/slot, 16,368 B max payload, CRC-32, header-last commit, IRAM XIP-safe). Exports `esp_flash_*` and `wifi_flash_*`. |
+| `esp32c6_wifi.ld` | Linker script for Flash XIP, IRAM/DRAM, BSS/arena, Wi-Fi heap, and main stack (64 KB default; override via `--defsym=_wifi_main_stack_size=...`). |
+| `rom/*.ld` | ESP32-C6 Mask ROM symbol tables. |
+| `fetch_blobs.py` | SHA-256-pinned fetcher and verifier for the 12 Espressif RF/PHY `.a` blobs (stored gitignored in `blobs/`). |
 
-## Fetching the Precompiled Espressif RF Blobs
+## RF blobs
 
-The 12 Espressif ESP32-C6 static archives (~12.5 MB total) are **not** committed to git.
-Fetch and verify them once before building Wi-Fi firmware:
+The 12 Espressif static archives (~12.5 MB) are not checked into git. Fetch and verify them once before building Wi-Fi firmware:
 
 ```sh
 python3 compiler/wifi_rt/fetch_blobs.py
-```
-
-Or copy + verify from an existing local cache:
-
-```sh
 python3 compiler/wifi_rt/fetch_blobs.py --from-dir /path/to/blobs
 python3 compiler/wifi_rt/fetch_blobs.py --check
 ```
 
-## Build-Time Macros (`blood_rt_wifi.c`)
+## Build macros (`blood_rt_wifi.c`)
 
 | Macro | Default | Description |
 |---|---|---|
@@ -44,5 +35,4 @@ python3 compiler/wifi_rt/fetch_blobs.py --check
 | `BLOOD_WIFI_STA_SSID` | `""` | STA SSID when `BLOOD_WIFI_STA_MODE=1` |
 | `BLOOD_WIFI_STA_PASS` | `""` | STA WPA2 passphrase when `BLOOD_WIFI_STA_MODE=1` |
 
-See [`NOTICE.md`](NOTICE.md) for Apache-2.0 attribution covering the Espressif ROM linker
-scripts and fetched RF blobs.
+See [`NOTICE.md`](NOTICE.md) for Apache-2.0 attribution covering the Espressif ROM linker scripts and fetched RF blobs.
